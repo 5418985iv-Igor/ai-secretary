@@ -1,0 +1,17 @@
+node_modules
+dist
+server.mjs
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.log
+coverage
+.DS_Store
+.vscode
+.idea
+Caddyfile
+DEPLOY.md
+docker-compose.yml
+Dockerfile

@@ -1,0 +1,6 @@
+{
+  "name": "Мой AI-секретарь",
+  "description": "Персональный AI-секретарь и база знаний Second Brain для быстрой записи мыслей, умной классификации, управления задачами и проектами.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
