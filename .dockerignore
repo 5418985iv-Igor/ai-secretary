@@ -1,12 +1,15 @@
 node_modules
 dist
+server.js
 server.mjs
+bun.lock
 .git
 .gitignore
 .env
 .env.*
 !.env.example
 *.log
+*.tsbuildinfo
 coverage
 .DS_Store
 .vscode

@@ -4,8 +4,8 @@ FROM node:22-alpine AS builder
 WORKDIR /app
 
 # Install all dependencies (including devDependencies needed for build)
-COPY package.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
 # Copy project source and configuration
 COPY . .
@@ -23,8 +23,8 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 # Install only production dependencies (includes drizzle-kit, pg, express, firebase-admin, openai)
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 # Copy built artifacts, Drizzle schema, and SQL migrations (for safe automatic DB migration on startup)
 COPY --from=builder --chown=node:node /app/dist ./dist
