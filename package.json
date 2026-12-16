@@ -8,10 +8,13 @@
     "start": "tsx server.ts",
     "build": "vite build",
     "build:server": "esbuild server.ts --platform=node --packages=external --bundle --format=esm --outfile=server.mjs",
+    "build:migrate": "esbuild src/db/runMigrations.ts --platform=node --packages=external --bundle --format=esm --outfile=migrate.mjs",
     "start:prod": "node server.mjs",
+    "db:migrate": "tsx src/db/runMigrations.ts",
+    "db:migrate:prod": "node migrate.mjs",
     "db:push": "drizzle-kit push --config=src/db/drizzle.config.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js server.mjs",
+    "clean": "rm -rf dist server.js server.mjs migrate.mjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

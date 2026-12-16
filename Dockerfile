@@ -10,8 +10,8 @@ RUN npm ci --no-audit --no-fund
 # Copy project source and configuration
 COPY . .
 
-# Build frontend (dist/) and bundle Express server (server.mjs)
-RUN npm run build && npm run build:server
+# Build frontend (dist/), Express server (server.mjs), and standalone migration runner (migrate.mjs)
+RUN npm run build && npm run build:server && npm run build:migrate
 
 
 # Stage 2: Production runtime image
@@ -29,6 +29,7 @@ RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 # Copy built artifacts, Drizzle schema, and SQL migrations (for safe automatic DB migration on startup)
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/server.mjs ./server.mjs
+COPY --from=builder --chown=node:node /app/migrate.mjs ./migrate.mjs
 COPY --from=builder --chown=node:node /app/src/db/schema.ts ./src/db/schema.ts
 COPY --from=builder --chown=node:node /app/src/db/drizzle.config.ts ./src/db/drizzle.config.ts
 COPY --from=builder --chown=node:node /app/src/db/migrations ./src/db/migrations

@@ -182,24 +182,3 @@ export async function syncInitialAdminFromEnv(): Promise<void> {
     }
   });
 }
-
-/**
- * Allows executing migrations standalone from CLI / docker-entrypoint.sh.
- */
-const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(__filename);
-
-if (isDirectExecution) {
-  runDatabaseMigrations()
-    .then(() => syncInitialAdminFromEnv())
-    .then(async () => {
-      await pool.end();
-      process.exit(0);
-    })
-    .catch(async (err) => {
-      console.error('Migration runner failed:', err);
-      await pool.end().catch(() => {});
-      process.exit(1);
-    });
-}

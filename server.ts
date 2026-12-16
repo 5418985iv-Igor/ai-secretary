@@ -13,7 +13,6 @@ import {
   type AuthRequest,
 } from './src/middleware/auth.ts';
 import { closePool } from './src/db/index.ts';
-import { runDatabaseMigrations, syncInitialAdminFromEnv } from './src/db/migrate.ts';
 import {
   AuthDomainError,
   addAllowedEmail,
@@ -1537,17 +1536,6 @@ app.post('/api/import', requireAuth, async (req: AuthRequest, res: Response) => 
 
 // Mount Vite in dev or static dist in production
 async function startServer() {
-  // Run safe, idempotent schema migration and INITIAL_ADMIN_EMAIL sync before serving requests
-  try {
-    await runDatabaseMigrations();
-    await syncInitialAdminFromEnv();
-  } catch (err) {
-    console.error('Database migration / initial admin sync failed on startup:', err);
-    if (process.env['NODE_ENV'] === 'production') {
-      throw err;
-    }
-  }
-
   const isProd = process.env['NODE_ENV'] === 'production';
 
   if (!isProd) {

@@ -2,6 +2,7 @@ node_modules
 dist
 server.js
 server.mjs
+migrate.mjs
 bun.lock
 .git
 .gitignore

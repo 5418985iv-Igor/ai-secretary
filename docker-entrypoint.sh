@@ -40,42 +40,8 @@ if [ "${RUN_DB_PUSH:-true}" = "true" ]; then
     });
   '
 
-  echo "Applying safe auth/RBAC SQL migration..."
-  node -e '
-    import("node:fs").then(async ({ default: fs }) => {
-      const { default: pg } = await import("pg");
-      const useSsl = process.env.SQL_SSL === "true";
-      const ssl = useSsl ? { rejectUnauthorized: false } : false;
-      const config = process.env.DATABASE_URL
-        ? { connectionString: process.env.DATABASE_URL, ssl, connectionTimeoutMillis: 5000 }
-        : {
-            host: process.env.SQL_HOST,
-            port: Number(process.env.SQL_PORT || 5432),
-            user: process.env.SQL_USER,
-            password: process.env.SQL_PASSWORD,
-            database: process.env.SQL_DB_NAME,
-            ssl,
-            connectionTimeoutMillis: 5000,
-          };
-      const sqlText = fs.readFileSync("./src/db/migrations/001_auth_rbac.sql", "utf8");
-      const client = new pg.Client(config);
-      await client.connect();
-      try {
-        await client.query("BEGIN");
-        await client.query(sqlText);
-        await client.query("COMMIT");
-        console.log("Migration 001_auth_rbac.sql applied.");
-      } catch (err) {
-        await client.query("ROLLBACK");
-        throw err;
-      } finally {
-        await client.end();
-      }
-    }).catch((err) => {
-      console.error("SQL migration failed:", err.message || err);
-      process.exit(1);
-    });
-  '
+  echo "Running database migrations and initial admin sync..."
+  node migrate.mjs
 
   echo "Syncing database schema with drizzle-kit..."
   ./node_modules/.bin/drizzle-kit push --force --config=src/db/drizzle.config.ts
