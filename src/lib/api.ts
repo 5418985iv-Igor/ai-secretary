@@ -1,6 +1,7 @@
 import { authFetch } from './auth';
 import { getTodayIso } from './utils';
 import type {
+  AIErrorDetails,
   AdminUsersResponse,
   AllowedEmailRecord,
   AskResult,
@@ -26,11 +27,13 @@ import type {
 export class ApiError extends Error {
   status: number;
   code?: string;
+  details?: AIErrorDetails;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, details?: AIErrorDetails) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -53,7 +56,11 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
       typeof data === 'object' && data && 'code' in data && typeof (data as { code: unknown }).code === 'string'
         ? (data as { code: string }).code
         : undefined;
-    throw new ApiError(errMsg, res.status, errCode);
+    const errDetails =
+      typeof data === 'object' && data && 'details' in data && typeof (data as { details: unknown }).details === 'object' && (data as { details: unknown }).details !== null
+        ? (data as { details: AIErrorDetails }).details
+        : undefined;
+    throw new ApiError(errMsg, res.status, errCode, errDetails);
   }
   return data as T;
 }

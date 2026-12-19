@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowUpRight, Loader2, Search } from 'lucide-react';
 import { api } from '../lib/api';
+import { AIErrorNotice, extractAIError, type AIErrorState } from './AIErrorNotice';
 import { formatDateTimeRu } from '../lib/utils';
 import type {
   AskCitation,
@@ -46,7 +47,7 @@ export function SearchView({
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AskResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AIErrorState | null>(null);
 
   const handleAsk = async (qOverride?: string) => {
     const q = (qOverride ?? question).trim();
@@ -58,9 +59,9 @@ export function SearchView({
       const res = await api.ask(q);
       setResult(res);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Ошибка поиска по базе.';
-      setError(msg);
-      onToast(msg, 'error');
+      const parsed = extractAIError(err, 'Ошибка поиска по базе.');
+      setError(parsed);
+      onToast(parsed.message, 'error');
     } finally {
       setBusy(false);
     }
@@ -156,11 +157,7 @@ export function SearchView({
           ))}
         </div>
 
-        {error && (
-          <p className="text-sm text-red-700 dark:text-red-400" role="alert">
-            {error}
-          </p>
-        )}
+        {error && <AIErrorNotice error={error} />}
       </section>
 
       {result && (

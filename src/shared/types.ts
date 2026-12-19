@@ -303,6 +303,19 @@ export interface AskResult {
   foundCount: number;
 }
 
+export interface AIErrorDetails {
+  category: string;
+  provider: string;
+  model: string;
+  upstreamStatus?: number;
+  upstreamCode?: string;
+  upstreamType?: string;
+  networkCode?: string;
+  requestId?: string;
+  rawMessage?: string;
+  hint?: string;
+}
+
 export interface BootstrapPayload {
   user: UserProfile;
   categories: CategoryRecord[];

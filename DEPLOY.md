@@ -16,7 +16,9 @@ nano .env
 ```
 
 Обязательные переменные:
-- `OPENAI_API_KEY` — серверный ключ OpenAI API
+- `LITELLM_API_KEY` — опциональный ключ доступа к вашему шлюзу LiteLLM / LLM-серверу (Virtual Key или Master Key, **не** ключ OpenAI; если шлюз работает без авторизации по ключу, оставьте пустым)
+- `LITELLM_BASE_URL` — базовый адрес LiteLLM / локального LLM-шлюза (по умолчанию `https://ai-gateway.vivonline.ru/v1`)
+- `LITELLM_MODEL` — имя модели, зарегистрированной на шлюзе (по умолчанию `deepseek-chat`)
 - `POSTGRES_PASSWORD` — надёжный пароль для PostgreSQL
 - `APP_URL` — публичный HTTPS-адрес сайта, например `https://brain.example.com` (без `/` на конце)
 - `GOOGLE_CLIENT_ID` — OAuth 2.0 Client ID из Google Cloud Console

@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { AIErrorNotice, extractAIError, type AIErrorState } from './AIErrorNotice';
 import {
   formatDateRu,
   formatDateTimeRu,
@@ -75,7 +76,7 @@ export function HomeView({
   const [captureResult, setCaptureResult] = useState<CaptureResult | null>(null);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [clarificationReply, setClarificationReply] = useState('');
-  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [captureError, setCaptureError] = useState<AIErrorState | null>(null);
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const baseTextRef = useRef('');
@@ -175,7 +176,7 @@ export function HomeView({
   const handleProcess = async (textOverride?: string) => {
     const textToSend = (textOverride ?? inputText).trim();
     if (textToSend.length < 2) {
-      setCaptureError('Введите или продиктуйте хотя бы пару слов.');
+      setCaptureError({ message: 'Введите или продиктуйте хотя бы пару слов.' });
       return;
     }
     if (isListening) {
@@ -202,9 +203,9 @@ export function HomeView({
         onToast('Похожая запись уже есть в базе — дубликат не создан.', 'info');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Ошибка обработки.';
-      setCaptureError(msg);
-      onToast(msg, 'error');
+      const parsed = extractAIError(err, 'Ошибка обработки.');
+      setCaptureError(parsed);
+      onToast(parsed.message, 'error');
     } finally {
       setIsProcessing(false);
     }
@@ -234,9 +235,9 @@ export function HomeView({
       await onRefresh();
       onToast('Мысль сохранена в базу данных.', 'success');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Не удалось сохранить запись.';
-      setCaptureError(msg);
-      onToast(msg, 'error');
+      const parsed = extractAIError(err, 'Не удалось сохранить запись.');
+      setCaptureError(parsed);
+      onToast(parsed.message, 'error');
     } finally {
       setIsSavingRaw(false);
     }
@@ -383,9 +384,7 @@ export function HomeView({
           </p>
         )}
         {captureError && (
-          <p className="mt-2 text-sm text-red-700 dark:text-red-400" role="alert">
-            {captureError}
-          </p>
+          <AIErrorNotice error={captureError} className="mt-2.5" />
         )}
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">

@@ -61,6 +61,7 @@ import {
   renderOAuthCallbackHtml,
 } from './src/server/oauth.ts';
 import {
+  AIServiceError,
   analyzeCaptureText,
   answerKnowledgeQuery,
   generateDailySummary,
@@ -97,6 +98,22 @@ function handleAdminError(res: Response, error: unknown, fallbackMessage: string
   }
   console.error('Admin API error:', error);
   res.status(500).json({ error: fallbackMessage });
+}
+
+function sendAIError(res: Response, error: unknown, fallbackMessage: string) {
+  // Always return HTTP 500 for upstream AI errors so reverse proxies (502/503/504)
+  // and client auth handling (401/403) do not mask or misinterpret the diagnostic message.
+  if (error instanceof AIServiceError) {
+    res.status(500).json({
+      error: error.message,
+      code: error.code,
+      details: error.details,
+    });
+    return;
+  }
+  res.status(500).json({
+    error: error instanceof Error ? error.message : fallbackMessage,
+  });
 }
 
 function getTodayInfo(clientDate?: string) {
@@ -1028,7 +1045,7 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
     });
   } catch (error) {
     console.error('POST /api/ai/capture error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Ошибка AI-обработки.' });
+    sendAIError(res, error, 'Ошибка AI-обработки.');
   }
 });
 
@@ -1347,7 +1364,7 @@ app.post('/api/ai/ask', requireAuth, async (req: AuthRequest, res: Response) => 
     res.json(result);
   } catch (error) {
     console.error('POST /api/ai/ask error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Ошибка поиска по базе.' });
+    sendAIError(res, error, 'Ошибка поиска по базе.');
   }
 });
 
@@ -1407,7 +1424,7 @@ app.post('/api/ai/daily-review', requireAuth, async (req: AuthRequest, res: Resp
     });
   } catch (error) {
     console.error('POST /api/ai/daily-review error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Ошибка формирования итогов дня.' });
+    sendAIError(res, error, 'Ошибка формирования итогов дня.');
   }
 });
 

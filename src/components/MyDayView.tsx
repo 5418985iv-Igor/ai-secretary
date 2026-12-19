@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Calendar, Check, FileText, Loader2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { AIErrorNotice, extractAIError, type AIErrorState } from './AIErrorNotice';
 import {
   addDaysIso,
   formatDateRu,
@@ -34,6 +35,7 @@ export function MyDayView({
   onToast,
 }: MyDayViewProps) {
   const [generating, setGenerating] = useState(false);
+  const [reviewError, setReviewError] = useState<AIErrorState | null>(null);
   const [activeReview, setActiveReview] = useState<DailyReviewRecord | null>(
     dailyReviews[0] ?? null,
   );
@@ -53,13 +55,16 @@ export function MyDayView({
 
   const handleGenerateReview = async () => {
     setGenerating(true);
+    setReviewError(null);
     try {
       const res = await api.generateDailyReview();
       setActiveReview(res.review);
       await onRefresh();
       onToast('Итоги дня сформированы и сохранены.', 'success');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Не удалось подвести итоги дня.', 'error');
+      const parsed = extractAIError(err, 'Не удалось подвести итоги дня.');
+      setReviewError(parsed);
+      onToast(parsed.message, 'error');
     } finally {
       setGenerating(false);
     }
@@ -163,6 +168,8 @@ export function MyDayView({
           )}
         </button>
       </div>
+
+      {reviewError && <AIErrorNotice error={reviewError} />}
 
       {/* Daily Summary Report */}
       {activeReview && (
