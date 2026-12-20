@@ -24,6 +24,8 @@ import { SearchView } from './components/SearchView';
 import { MyDayView } from './components/MyDayView';
 import { SettingsView } from './components/SettingsView';
 import { UsersAdminView } from './components/UsersAdminView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import type { AskCitation, AuthConfigStatus, BootstrapPayload, UserProfile } from './shared/types';
 
 type TabId =
@@ -84,9 +86,13 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  // Apply Tailwind v4 `.dark` class
+  // Apply Tailwind v4 `.dark` class and sync browser theme-color
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#0f172a' : '#f8fafc');
+    }
   }, [theme]);
 
   const stopPolling = useCallback(() => {
@@ -279,12 +285,15 @@ export default function App() {
 
   if (!sessionUser) {
     return (
-      <LoginView
-        onSignIn={handleSignIn}
-        error={authError}
-        busy={authBusy}
-        config={authConfig}
-      />
+      <>
+        <LoginView
+          onSignIn={handleSignIn}
+          error={authError}
+          busy={authBusy}
+          config={authConfig}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -411,13 +420,19 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-100 dark:border-slate-800 space-y-0.5">
-          <p className="text-xs font-medium text-slate-700 dark:text-slate-200 truncate">
-            {data.user.displayName || data.user.email}
-          </p>
-          <p className="text-[11px] text-slate-400 dark:text-slate-500">
-            {isAdmin ? 'Администратор' : 'Пользователь'}
-          </p>
+        <div className="p-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+          <PWAInstallButton
+            variant="sidebar"
+            onInstalled={() => showToast('Приложение установлено.', 'success')}
+          />
+          <div className="px-1 space-y-0.5">
+            <p className="text-xs font-medium text-slate-700 dark:text-slate-200 truncate">
+              {data.user.displayName || data.user.email}
+            </p>
+            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+              {isAdmin ? 'Администратор' : 'Пользователь'}
+            </p>
+          </div>
         </div>
       </aside>
 
@@ -499,6 +514,15 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-3 border-t border-slate-100 dark:border-slate-800">
+              <PWAInstallButton
+                variant="sidebar"
+                onInstalled={() => {
+                  setMobileMenuOpen(false);
+                  showToast('Приложение установлено.', 'success');
+                }}
+              />
+            </div>
           </div>
         </div>
       )}
@@ -657,6 +681,7 @@ export default function App() {
           {toast.message}
         </div>
       )}
+      <OfflineIndicator />
     </div>
   );
 }

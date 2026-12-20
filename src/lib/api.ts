@@ -211,7 +211,12 @@ export const api = {
     longitude?: number | null;
     locationLabel?: string | null;
     skipDuplicateCheck?: boolean;
-  }): Promise<{ note: NoteRecord }> {
+  }): Promise<{
+    note: NoteRecord;
+    matchedProjectName?: string | null;
+    unmatchedDirective?: boolean;
+    unmatchedProjectHint?: string | null;
+  }> {
     const res = await authFetch('/api/notes', {
       method: 'POST',
       body: JSON.stringify(payload),

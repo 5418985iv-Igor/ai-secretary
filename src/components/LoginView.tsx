@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AlertCircle, ArrowRight, BookOpenCheck, ShieldAlert } from 'lucide-react';
 import type { AuthConfigStatus } from '../shared/types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface LoginViewProps {
   onSignIn: () => Promise<void>;
@@ -35,15 +36,18 @@ export function LoginView({ onSignIn, error, busy, config }: LoginViewProps) {
           </p>
 
           <div className="space-y-4">
-            <button
-              type="button"
-              onClick={onSignIn}
-              disabled={busy || Boolean(googleMissing)}
-              className="inline-flex items-center justify-center gap-3 px-6 py-3.5 text-sm font-medium text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-900 rounded-lg hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors disabled:opacity-60 cursor-pointer min-h-[44px]"
-            >
-              <span>{busy ? 'Выполняется вход…' : 'Войти через Google'}</span>
-              {!busy && <ArrowRight className="w-4 h-4" aria-hidden="true" />}
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={onSignIn}
+                disabled={busy || Boolean(googleMissing)}
+                className="inline-flex items-center justify-center gap-3 px-6 py-3.5 text-sm font-medium text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-900 rounded-lg hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors disabled:opacity-60 cursor-pointer min-h-[44px]"
+              >
+                <span>{busy ? 'Выполняется вход…' : 'Войти через Google'}</span>
+                {!busy && <ArrowRight className="w-4 h-4" aria-hidden="true" />}
+              </button>
+              <PWAInstallButton variant="login" />
+            </div>
 
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Вход разрешён только для Gmail-адресов, добавленных администратором в белый список.

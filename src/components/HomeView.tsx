@@ -222,7 +222,7 @@ export function HomeView({
     setIsSavingRaw(true);
     try {
       const geo = await resolveGeoIfEnabled();
-      await api.createNote({
+      const created = await api.createNote({
         originalText: textToSend,
         processedSummary: textToSend.slice(0, 180),
         type: 'thought',
@@ -233,7 +233,18 @@ export function HomeView({
       });
       setInputText('');
       await onRefresh();
-      onToast('Мысль сохранена в базу данных.', 'success');
+      if (created.matchedProjectName) {
+        onToast(`Сохранено в проект «${created.matchedProjectName}».`, 'success');
+      } else if (created.unmatchedDirective) {
+        onToast(
+          created.unmatchedProjectHint
+            ? `Проект «${created.unmatchedProjectHint}» не найден — заметка сохранена без проекта.`
+            : 'Указанный проект не найден — заметка сохранена без проекта.',
+          'info',
+        );
+      } else {
+        onToast('Мысль сохранена в базу данных.', 'success');
+      }
     } catch (err) {
       const parsed = extractAIError(err, 'Не удалось сохранить запись.');
       setCaptureError(parsed);
@@ -285,32 +296,25 @@ export function HomeView({
 
   const handleApplyProjectLink = async (link: ProposedProjectLink) => {
     try {
-      let targetProjectId = link.existingProjectId;
-      if (!targetProjectId && link.newProjectName) {
-        const created = await api.createProject({
-          name: link.newProjectName,
-          description: link.reason,
-          status: 'active',
-        });
-        targetProjectId = created.project.id;
+      const targetProjectId = link.existingProjectId;
+      if (!targetProjectId) {
+        return;
       }
-      if (targetProjectId) {
-        await api.linkNoteToProject(targetProjectId, link.noteId);
-        // Also pre-assign project to any proposed tasks from this note
-        setCaptureResult((prev) =>
-          prev
-            ? {
-                ...prev,
-                proposedProjectLinks: prev.proposedProjectLinks.filter((l) => l.noteId !== link.noteId),
-                proposedTasks: prev.proposedTasks.map((t) =>
-                  t.sourceNoteId === link.noteId ? { ...t, projectId: targetProjectId } : t,
-                ),
-              }
-            : null,
-        );
-        await onRefresh();
-        onToast('Запись связана с проектом.', 'success');
-      }
+      await api.linkNoteToProject(targetProjectId, link.noteId);
+      // Also pre-assign project to any proposed tasks from this note
+      setCaptureResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              proposedProjectLinks: prev.proposedProjectLinks.filter((l) => l.noteId !== link.noteId),
+              proposedTasks: prev.proposedTasks.map((t) =>
+                t.sourceNoteId === link.noteId ? { ...t, projectId: targetProjectId } : t,
+              ),
+            }
+          : null,
+      );
+      await onRefresh();
+      onToast('Запись связана с проектом.', 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Не удалось связать с проектом.', 'error');
     }
@@ -523,6 +527,14 @@ export function HomeView({
                       <span>{NOTE_TYPE_LABELS[n.type]}</span>
                       <span aria-hidden="true">·</span>
                       <span>{n.category}</span>
+                      {projectNameById(n.projectId) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-medium text-blue-700 dark:text-blue-400">
+                            Проект: {projectNameById(n.projectId)}
+                          </span>
+                        </>
+                      )}
                       {n.tags.length > 0 && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -677,38 +689,38 @@ export function HomeView({
             </div>
           )}
 
-          {/* Proposed Project Links */}
-          {captureResult.proposedProjectLinks.length > 0 && (
+          {/* Proposed Project Links (existing projects only) */}
+          {captureResult.proposedProjectLinks.some((l) => l.existingProjectId && l.existingProjectName) && (
             <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
               <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-3">
-                Предложение связать с проектом
+                Предложение связать с существующим проектом
               </h3>
               <div className="space-y-2.5">
-                {captureResult.proposedProjectLinks.map((link) => (
-                  <div
-                    key={`${link.noteId}-${link.existingProjectId ?? link.newProjectName}`}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-4 py-3"
-                  >
-                    <div className="text-sm">
-                      <p className="font-medium text-slate-900 dark:text-slate-100">
-                        {link.existingProjectName
-                          ? `Связать с проектом «${link.existingProjectName}»`
-                          : `Создать проект «${link.newProjectName}»`}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {link.reason}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleApplyProjectLink(link)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                {captureResult.proposedProjectLinks
+                  .filter((link) => link.existingProjectId && link.existingProjectName)
+                  .map((link) => (
+                    <div
+                      key={`${link.noteId}-${link.existingProjectId}`}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-4 py-3"
                     >
-                      <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>{link.existingProjectId ? 'Связать' : 'Создать и связать'}</span>
-                    </button>
-                  </div>
-                ))}
+                      <div className="text-sm">
+                        <p className="font-medium text-slate-900 dark:text-slate-100">
+                          {`Связать с проектом «${link.existingProjectName}»`}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {link.reason}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleApplyProjectLink(link)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Связать</span>
+                      </button>
+                    </div>
+                  ))}
               </div>
             </div>
           )}
@@ -826,6 +838,14 @@ export function HomeView({
                     <span>{NOTE_TYPE_LABELS[note.type]}</span>
                     <span aria-hidden="true">·</span>
                     <span>{note.category}</span>
+                    {projectNameById(note.projectId) && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-medium text-blue-700 dark:text-blue-400">
+                          Проект: {projectNameById(note.projectId)}
+                        </span>
+                      </>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">{formatDateTimeRu(note.createdAt)}</span>
                   </div>

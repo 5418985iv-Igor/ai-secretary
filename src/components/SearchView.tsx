@@ -1,8 +1,12 @@
-import { useState } from 'react';
-import { ArrowUpRight, Loader2, Search } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowUpRight, Loader2, Mic, MicOff, Search } from 'lucide-react';
 import { api } from '../lib/api';
 import { AIErrorNotice, extractAIError, type AIErrorState } from './AIErrorNotice';
-import { formatDateTimeRu } from '../lib/utils';
+import {
+  formatDateTimeRu,
+  getSpeechRecognitionCtor,
+  type BrowserSpeechRecognition,
+} from '../lib/utils';
 import type {
   AskCitation,
   AskResult,
@@ -46,12 +50,87 @@ export function SearchView({
 }: SearchViewProps) {
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [speechError, setSpeechError] = useState<string | null>(null);
   const [result, setResult] = useState<AskResult | null>(null);
   const [error, setError] = useState<AIErrorState | null>(null);
+
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const baseTextRef = useRef('');
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  const speechSupported = Boolean(getSpeechRecognitionCtor());
+
+  const toggleVoice = () => {
+    setSpeechError(null);
+    if (isListening) {
+      recognitionRef.current?.stop();
+      setIsListening(false);
+      return;
+    }
+
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setSpeechError('Голосовой ввод не поддерживается в этом браузере. Используйте ввод с клавиатуры.');
+      return;
+    }
+
+    const recognition = new Ctor();
+    recognition.lang = 'ru-RU';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    baseTextRef.current = question ? `${question.trim()} ` : '';
+
+    recognition.onresult = (event) => {
+      let transcript = '';
+      for (let i = 0; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+      }
+      setQuestion(baseTextRef.current + transcript.trimStart());
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setSpeechError('Доступ к микрофону запрещён. Разрешите его в настройках браузера.');
+      } else if (event.error !== 'no-speech') {
+        setSpeechError('Не удалось распознать речь. Попробуйте ещё раз.');
+      }
+      setIsListening(false);
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+      setIsListening(true);
+    } catch {
+      setSpeechError('Не удалось запустить микрофон.');
+      setIsListening(false);
+    }
+  };
 
   const handleAsk = async (qOverride?: string) => {
     const q = (qOverride ?? question).trim();
     if (q.length < 2) return;
+    if (isListening) {
+      recognitionRef.current?.stop();
+      setIsListening(false);
+    }
+    setSpeechError(null);
     setQuestion(q);
     setBusy(true);
     setError(null);
@@ -128,21 +207,51 @@ export function SearchView({
               className="w-full pl-10 pr-4 py-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
             />
           </div>
-          <button
-            type="submit"
-            disabled={busy || question.trim().length < 2}
-            className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg text-sm font-medium bg-slate-900 text-white dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 cursor-pointer whitespace-nowrap min-h-[44px]"
-          >
-            {busy ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                <span>Ищу…</span>
-              </>
-            ) : (
-              <span>Найти</span>
-            )}
-          </button>
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleVoice}
+              title={speechSupported ? 'Диктовать голосом' : 'Голосовой ввод не поддерживается'}
+              className={`inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-lg text-sm font-medium border transition-colors min-h-[44px] whitespace-nowrap cursor-pointer ${
+                isListening
+                  ? 'bg-red-50 border-red-300 text-red-700 dark:bg-red-950/60 dark:border-red-800 dark:text-red-300'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              {isListening ? (
+                <>
+                  <MicOff className="w-4 h-4" aria-hidden="true" />
+                  <span>Остановить диктовку</span>
+                </>
+              ) : (
+                <>
+                  <Mic className="w-4 h-4" aria-hidden="true" />
+                  <span>Диктовать</span>
+                </>
+              )}
+            </button>
+            <button
+              type="submit"
+              disabled={busy || question.trim().length < 2}
+              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg text-sm font-medium bg-slate-900 text-white dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 cursor-pointer whitespace-nowrap min-h-[44px]"
+            >
+              {busy ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  <span>Ищу…</span>
+                </>
+              ) : (
+                <span>Найти</span>
+              )}
+            </button>
+          </div>
         </form>
+
+        {speechError && (
+          <p className="text-xs text-amber-700 dark:text-amber-400" role="alert">
+            {speechError}
+          </p>
+        )}
 
         <div className="flex flex-wrap gap-2">
           {SAMPLE_QUESTIONS.map((q) => (

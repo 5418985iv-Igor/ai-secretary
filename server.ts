@@ -66,6 +66,11 @@ import {
   answerKnowledgeQuery,
   generateDailySummary,
 } from './src/server/ai.ts';
+import {
+  capitalizeFirstLetter,
+  cleanSummaryFromProjectDirective,
+  matchExplicitProjectDirective,
+} from './src/server/projectMatcher.ts';
 import type { ProposedProjectLink, ProposedTask } from './src/shared/types.ts';
 
 dotenv.config();
@@ -891,8 +896,16 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
     const workspace = await getBootstrapData(user.id);
     const { todayIso, weekdayRu } = getTodayInfo(parsed.data.clientDate);
 
+    // Deterministically check if the message starts with an explicit project directive,
+    // e.g. "проект вентиль и какой-то текст". Matches ONLY existing projects.
+    const explicitMatch = matchExplicitProjectDirective(parsed.data.text, workspace.projects);
+    const textForAnalysis =
+      explicitMatch.project && explicitMatch.cleanedText
+        ? explicitMatch.cleanedText
+        : parsed.data.text;
+
     const analysis = await analyzeCaptureText({
-      rawText: parsed.data.text,
+      rawText: textForAnalysis,
       todayIso,
       weekdayRu,
       categories: workspace.categories.map((c) => c.name),
@@ -913,6 +926,10 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
         .filter((t) => t.status === 'new' || t.status === 'in_progress' || t.status === 'deferred')
         .map((t) => ({ id: t.id, title: t.title, status: t.status, dueDate: t.dueDate })),
       locationLabel: parsed.data.locationLabel ?? null,
+      explicitProject: explicitMatch.project
+        ? { id: explicitMatch.project.id, name: explicitMatch.project.name }
+        : null,
+      unmatchedProjectDirective: explicitMatch.hasDirective && !explicitMatch.project,
     });
 
     const captureGroupId = crypto.randomUUID();
@@ -921,6 +938,10 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
     const proposedTasks: ProposedTask[] = [];
     const proposedProjectLinks: ProposedProjectLink[] = [];
     const skippedDuplicates: { text: string; reason: string }[] = [];
+    const autoLinkedProjectNames = new Set<string>();
+    let sawUnmatchedItemDirective: string | null =
+      explicitMatch.hasDirective && !explicitMatch.project ? explicitMatch.unmatchedHint : null;
+    let hasUnmatchedDirective = explicitMatch.hasDirective && !explicitMatch.project;
 
     const validProjectIds = new Set(workspace.projects.map((p) => p.id));
     const projectById = new Map(workspace.projects.map((p) => [p.id, p]));
@@ -930,10 +951,15 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
         .map((t) => t.title.trim().toLowerCase()),
     );
 
+    const fallbackText =
+      explicitMatch.project && explicitMatch.cleanedText
+        ? capitalizeFirstLetter(explicitMatch.cleanedText)
+        : parsed.data.text;
+
     const items = analysis.items.length > 0 ? analysis.items : [
       {
         originalExcerpt: parsed.data.text,
-        processedSummary: parsed.data.text.slice(0, 180),
+        processedSummary: fallbackText.slice(0, 180),
         type: 'thought' as const,
         category: user.settingsJson.defaultCategory || 'Работа',
         tags: [],
@@ -948,9 +974,37 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      const originalExcerpt = (item.originalExcerpt || parsed.data.text).trim();
-      const summary = (item.processedSummary || originalExcerpt.slice(0, 180)).trim();
+      const itemRawExcerpt = (item.originalExcerpt || textForAnalysis).trim();
+
+      // Also support explicit "проект <название> ..." on individual items inside a multi-note capture
+      const itemMatch = matchExplicitProjectDirective(itemRawExcerpt, workspace.projects);
+      const itemExplicitProject = itemMatch.project ?? explicitMatch.project ?? null;
+      const itemHasUnmatchedDirective =
+        itemMatch.hasDirective && !itemMatch.project
+          ? true
+          : !itemMatch.project && explicitMatch.hasDirective && !explicitMatch.project;
+
+      if (itemMatch.hasDirective && !itemMatch.project) {
+        hasUnmatchedDirective = true;
+        if (!sawUnmatchedItemDirective && itemMatch.unmatchedHint) {
+          sawUnmatchedItemDirective = itemMatch.unmatchedHint;
+        }
+      }
+
+      // Preserve the full original message for single-item captures (so "проект вентиль ..." stays visible in history and dedup stays accurate)
+      const originalExcerpt =
+        items.length === 1 ? parsed.data.text : itemRawExcerpt;
+
+      let summary = (item.processedSummary || itemRawExcerpt.slice(0, 180)).trim();
+      if (itemExplicitProject) {
+        summary = cleanSummaryFromProjectDirective(summary, itemExplicitProject);
+      }
+      if (!summary) {
+        summary = fallbackText.slice(0, 180);
+      }
+
       const category = item.category || user.settingsJson.defaultCategory || 'Работа';
+      const autoProjectId = itemExplicitProject ? itemExplicitProject.id : null;
 
       const noteResult = await createNote(user.id, {
         originalText: originalExcerpt,
@@ -958,6 +1012,7 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
         type: item.type,
         category,
         tags: (item.tags ?? []).map((t) => t.replace(/^#/, '').trim().toLowerCase()).filter(Boolean),
+        projectId: autoProjectId,
         parentCaptureId: captureGroupId,
         latitude: parsed.data.latitude ?? null,
         longitude: parsed.data.longitude ?? null,
@@ -976,12 +1031,21 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
       const savedNote = serializeNote(noteResult.note);
       savedNotes.push(savedNote);
 
-      // Save unambiguous decisions immediately and link to source note
+      if (autoProjectId && savedNote.projectId === autoProjectId && itemExplicitProject) {
+        autoLinkedProjectNames.add(itemExplicitProject.name);
+        await appendProjectHistory(
+          user.id,
+          autoProjectId,
+          `Добавлена запись: «${savedNote.processedSummary}»`,
+        );
+      }
+
+      // Save unambiguous decisions immediately and link to source note (and matched project if any)
       if (item.isDecision && item.decisionTitle) {
         const decisionRow = await createDecision(user.id, {
           title: item.decisionTitle,
           description: item.decisionDescription || summary,
-          projectId: null,
+          projectId: savedNote.projectId,
           sourceNoteId: savedNote.id,
         });
         savedDecisions.push(serializeDecision(decisionRow));
@@ -992,10 +1056,12 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
         const normTitle = item.taskProposal.title.trim().toLowerCase();
         const isPossibleDup = activeTaskTitlesLower.has(normTitle);
         const suggestedProjId =
+          savedNote.projectId ??
+          (!itemHasUnmatchedDirective &&
           item.projectSuggestion?.existingProjectId &&
           validProjectIds.has(item.projectSuggestion.existingProjectId)
             ? item.projectSuggestion.existingProjectId
-            : null;
+            : null);
         proposedTasks.push({
           tempId: crypto.randomUUID(),
           title: item.taskProposal.title.trim(),
@@ -1007,31 +1073,48 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
               : null,
           category,
           projectId: suggestedProjId,
-          suggestedProjectName: item.projectSuggestion?.newProjectName || null,
+          suggestedProjectName: null,
           sourceNoteId: savedNote.id,
           duplicateWarning: isPossibleDup ? 'Похожая активная задача уже существует.' : null,
         });
       }
 
-      // Propose project link (do NOT auto-merge blindly)
+      // Propose project link ONLY for existing projects (never propose creating new projects)
       if (
-        item.projectSuggestion &&
-        ((item.projectSuggestion.existingProjectId &&
-          validProjectIds.has(item.projectSuggestion.existingProjectId)) ||
-          item.projectSuggestion.newProjectName)
+        !savedNote.projectId &&
+        !itemHasUnmatchedDirective &&
+        item.projectSuggestion?.existingProjectId &&
+        validProjectIds.has(item.projectSuggestion.existingProjectId)
       ) {
-        const existProj = item.projectSuggestion.existingProjectId
-          ? projectById.get(item.projectSuggestion.existingProjectId) ?? null
-          : null;
-        proposedProjectLinks.push({
-          noteId: savedNote.id,
-          noteSummary: savedNote.processedSummary,
-          existingProjectId: existProj ? existProj.id : null,
-          existingProjectName: existProj ? existProj.name : null,
-          newProjectName: existProj ? null : item.projectSuggestion.newProjectName,
-          reason: item.projectSuggestion.reason || 'Смысловая связь с проектом.',
-        });
+        const existProj = projectById.get(item.projectSuggestion.existingProjectId) ?? null;
+        if (existProj) {
+          proposedProjectLinks.push({
+            noteId: savedNote.id,
+            noteSummary: savedNote.processedSummary,
+            existingProjectId: existProj.id,
+            existingProjectName: existProj.name,
+            newProjectName: null,
+            reason: item.projectSuggestion.reason || 'Смысловая связь с проектом.',
+          });
+        }
       }
+    }
+
+    let secretaryComment = analysis.secretaryComment;
+    if (autoLinkedProjectNames.size > 0) {
+      const namesList = Array.from(autoLinkedProjectNames)
+        .map((n) => `«${n}»`)
+        .join(', ');
+      const suffix =
+        autoLinkedProjectNames.size === 1
+          ? `Сразу добавлено в проект ${namesList}.`
+          : `Сразу добавлено в проекты: ${namesList}.`;
+      secretaryComment = secretaryComment ? `${secretaryComment} ${suffix}` : suffix;
+    } else if (hasUnmatchedDirective) {
+      const notFoundMsg = sawUnmatchedItemDirective
+        ? `Проект «${sawUnmatchedItemDirective}» не найден среди существующих — новый проект не создан, заметка сохранена без проекта.`
+        : 'Указанный проект не найден среди существующих — новый проект не создан, заметка сохранена без проекта.';
+      secretaryComment = secretaryComment ? `${secretaryComment} ${notFoundMsg}` : notFoundMsg;
     }
 
     res.json({
@@ -1041,7 +1124,7 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
       proposedProjectLinks,
       skippedDuplicates,
       clarificationQuestion: analysis.clarificationQuestion,
-      secretaryComment: analysis.secretaryComment,
+      secretaryComment,
     });
   } catch (error) {
     console.error('POST /api/ai/capture error:', error);
@@ -1058,13 +1141,36 @@ app.post('/api/notes', requireAuth, async (req: AuthRequest, res: Response) => {
   }
   try {
     const user = resolveUser(req);
+    let resolvedProjectId = parsed.data.projectId ?? null;
+    let resolvedSummary = parsed.data.processedSummary;
+    let matchedProjectName: string | null = null;
+    let unmatchedProjectHint: string | null = null;
+    let unmatchedDirective = false;
+
+    if (!resolvedProjectId) {
+      const workspace = await getBootstrapData(user.id);
+      const match = matchExplicitProjectDirective(parsed.data.originalText, workspace.projects);
+      if (match.project) {
+        resolvedProjectId = match.project.id;
+        matchedProjectName = match.project.name;
+        if (!resolvedSummary || resolvedSummary === parsed.data.originalText.slice(0, 180)) {
+          resolvedSummary = match.cleanedText
+            ? capitalizeFirstLetter(match.cleanedText).slice(0, 180)
+            : parsed.data.originalText.slice(0, 180);
+        }
+      } else if (match.hasDirective) {
+        unmatchedDirective = true;
+        unmatchedProjectHint = match.unmatchedHint;
+      }
+    }
+
     const result = await createNote(user.id, {
       originalText: parsed.data.originalText,
-      processedSummary: parsed.data.processedSummary || parsed.data.originalText.slice(0, 180),
+      processedSummary: resolvedSummary || parsed.data.originalText.slice(0, 180),
       type: parsed.data.type || 'thought',
       category: parsed.data.category || user.settingsJson.defaultCategory || 'Работа',
       tags: parsed.data.tags ?? [],
-      projectId: parsed.data.projectId ?? null,
+      projectId: resolvedProjectId,
       latitude: parsed.data.latitude ?? null,
       longitude: parsed.data.longitude ?? null,
       locationLabel: parsed.data.locationLabel ?? null,
@@ -1077,7 +1183,21 @@ app.post('/api/notes', requireAuth, async (req: AuthRequest, res: Response) => {
       });
       return;
     }
-    res.status(201).json({ note: serializeNote(result.note) });
+
+    if (matchedProjectName && result.note.projectId === resolvedProjectId && resolvedProjectId) {
+      await appendProjectHistory(
+        user.id,
+        resolvedProjectId,
+        `Добавлена запись: «${result.note.processedSummary}»`,
+      );
+    }
+
+    res.status(201).json({
+      note: serializeNote(result.note),
+      matchedProjectName,
+      unmatchedDirective,
+      unmatchedProjectHint,
+    });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Ошибка сохранения заметки.' });
   }
@@ -1564,10 +1684,32 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.webmanifest') || filePath.endsWith('manifest.json')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (
+            filePath.endsWith('/sw.js') ||
+            filePath.endsWith('/registerSW.js') ||
+            /\/workbox-[^/]+\.js$/.test(filePath)
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            if (filePath.endsWith('/sw.js')) {
+              res.setHeader('Service-Worker-Allowed', '/');
+            }
+          }
+        },
+      }),
+    );
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'API route not found' });
+        return;
+      }
+      if (/\.(?:webmanifest|json|js|css|png|jpg|jpeg|svg|ico|woff2?)$/i.test(req.path)) {
+        res.status(404).end();
         return;
       }
       const indexHtml = path.join(distDir, 'index.html');

@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { Download, LogOut, Moon, Plus, Sun, Trash2, Upload } from 'lucide-react';
 import { api } from '../lib/api';
+import { PWAInstallButton } from './PWAInstallButton';
 import type { CategoryRecord, UserProfile } from '../shared/types';
 
 interface SettingsViewProps {
@@ -285,6 +286,22 @@ export function SettingsView({
             {importSummary}
           </p>
         )}
+      </section>
+
+      {/* App Installation (PWA) */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Приложение на устройство
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Установите «Мой AI-секретарь» на телефон или компьютер — приложение будет открываться в отдельном окне без строки браузера.
+          </p>
+        </div>
+        <PWAInstallButton
+          variant="settings"
+          onInstalled={() => onToast('Приложение установлено.', 'success')}
+        />
       </section>
 
       {/* Account */}

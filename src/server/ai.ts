@@ -531,13 +531,12 @@ const captureAnalysisSchema = z.object({
         projectSuggestion: z
           .object({
             existingProjectId: z.number().int().nullable().optional().transform((v) => v ?? null),
-            newProjectName: z.string().nullable().optional().transform((v) => (v && v.trim() ? v.trim() : null)),
             reason: z.string().nullable().optional().transform((v) => v ?? ''),
           })
           .nullable()
           .optional()
           .transform((v) => {
-            if (!v || (!v.existingProjectId && !v.newProjectName)) return null;
+            if (!v || !v.existingProjectId) return null;
             return v;
           }),
       }),
@@ -601,7 +600,6 @@ export interface AICaptureAnalysisItem {
   decisionDescription: string | null;
   projectSuggestion: {
     existingProjectId: number | null;
-    newProjectName: string | null;
     reason: string;
   } | null;
 }
@@ -621,6 +619,8 @@ export async function analyzeCaptureText(params: {
   recentNotes: { id: number; summary: string; category: string; type: string; projectId: number | null }[];
   activeTasks: { id: number; title: string; status: string; dueDate: string | null }[];
   locationLabel?: string | null;
+  explicitProject?: { id: number; name: string } | null;
+  unmatchedProjectDirective?: boolean;
 }): Promise<AICaptureAnalysisResponse> {
   const client = getClient();
   const model = getModelName();
@@ -636,7 +636,11 @@ export async function analyzeCaptureText(params: {
 5. НЕ превращай каждую мысль в задачу! Ставь hasConcreteAction=true и заполняй taskProposal ТОЛЬКО если есть конкретное действие, которое нужно выполнить (позвонить, купить, изучить, подготовить, написать, проверить, внедрить). Например, «Интересная статья про AI» или «Обсуждали с директором складской учёт» без действия — это НЕ задача.
 6. НИКОГДА не придумывай сроки! Если дата или день недели явно НЕ указаны в тексте пользователя, dueDate ОБЯЗАТЕЛЬНО должен быть null. Если указаны относительно (сегодня, завтра, в пятницу, на следующей неделе и т.п.), вычисли точную дату в формате YYYY-MM-DD относительно сегодняшней даты (${params.todayIso}, ${params.weekdayRu}).
 7. Не предлагай дубликаты задач, уже присутствующих в activeTasks, если смысл явно совпадает — лучше отметь это в secretaryComment.
-8. Связь с проектами: проверяй список existingProjects. Если запись явно относится к существующему проекту, укажи existingProjectId и объясни reason. Если 2+ мысли или новая идея тянут на новый проект, укажи existingProjectId=null и newProjectName с коротким ясным названием. НЕ выдумывай связи без оснований.
+8. Связь с проектами — ИСПОЛЬЗУЙ ТОЛЬКО существующие проекты из списка existingProjects. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО придумывать или предлагать создание новых проектов!
+   - Если в контексте передан explicitProject, запись уже относится к этому проекту: ставь projectSuggestion.existingProjectId = explicitProject.id и не включай служебную фразу «проект <название>» в processedSummary.
+   - Если пользователь в начале фразы назвал проект (например, «проект вентиль и какой-то текст»), найди его в existingProjects (без учёта регистра и ё/е). Если он есть — укажи его existingProjectId.
+   - Если указанного проекта НЕ существует в existingProjects (в том числе если передан unmatchedProjectDirective=true), верни projectSuggestion = null. НЕ подставляй другой проект вместо несуществующего и НЕ предлагай новый.
+   - Если проект не указан явно, но запись очевидно относится к одному из existingProjects, можно указать его existingProjectId и коротко объяснить reason. Иначе — null.
 9. Если формулировка действительно неоднозначна (например, неясно кого именно набрать или какой конкретный шаг имеется в виду), задай ОДИН короткий уточняющий вопрос в clarificationQuestion. Если всё понятно — верни null. Не перегружай пользователя вопросами!
 10. secretaryComment — одна спокойная, деловая фраза на русском языке о том, что ты выделил и организовал (без воды, восклицаний и канцелярита).
 
@@ -663,7 +667,6 @@ export async function analyzeCaptureText(params: {
       "decisionDescription": "string | null",
       "projectSuggestion": {
         "existingProjectId": number | null,
-        "newProjectName": "string | null",
         "reason": "string"
       } | null
     }
@@ -675,7 +678,9 @@ export async function analyzeCaptureText(params: {
     weekday: params.weekdayRu,
     location: params.locationLabel || null,
     availableCategories: params.categories,
-    existingProjects: params.existingProjects.slice(0, 30),
+    existingProjects: params.existingProjects.slice(0, 200),
+    explicitProject: params.explicitProject ?? null,
+    unmatchedProjectDirective: Boolean(params.unmatchedProjectDirective),
     recentNotes: params.recentNotes.slice(0, 20),
     activeTasks: params.activeTasks.slice(0, 30),
     userMessage: params.rawText,
