@@ -188,6 +188,8 @@ export async function getBootstrapData(userId: number) {
         longitude: n.longitude,
         locationLabel: n.locationLabel,
         clarificationQuestion: n.clarificationQuestion,
+        isArchived: n.isArchived ?? false,
+        archivedAt: n.archivedAt ? n.archivedAt.toISOString() : null,
         createdAt: n.createdAt.toISOString(),
         updatedAt: n.updatedAt.toISOString(),
       })),
@@ -287,6 +289,8 @@ export async function createNote(
     longitude?: number | null;
     locationLabel?: string | null;
     clarificationQuestion?: string | null;
+    isArchived?: boolean;
+    archivedAt?: Date | null;
     skipDuplicateCheck?: boolean;
   },
 ) {
@@ -304,6 +308,7 @@ export async function createNote(
     }
     await ensureCategoryExists(userId, input.category);
     const ownedProjectId = await assertOwnedProjectId(userId, input.projectId);
+    const isArchived = input.isArchived ?? false;
     const [created] = await db
       .insert(notes)
       .values({
@@ -320,6 +325,8 @@ export async function createNote(
         longitude: input.longitude ?? null,
         locationLabel: input.locationLabel ?? null,
         clarificationQuestion: input.clarificationQuestion ?? null,
+        isArchived,
+        archivedAt: isArchived ? (input.archivedAt ?? new Date()) : null,
       })
       .returning();
     return { duplicate: false as const, note: created };
@@ -339,6 +346,7 @@ export async function updateNote(
     tags?: string[];
     projectId?: number | null;
     clarificationQuestion?: string | null;
+    isArchived?: boolean;
   },
 ) {
   try {
@@ -358,6 +366,15 @@ export async function updateNote(
         ? existing.projectId
         : await assertOwnedProjectId(userId, patch.projectId);
 
+    const nextIsArchived =
+      patch.isArchived === undefined ? existing.isArchived : patch.isArchived;
+    let nextArchivedAt = existing.archivedAt;
+    if (nextIsArchived && !existing.isArchived) {
+      nextArchivedAt = new Date();
+    } else if (!nextIsArchived && existing.isArchived) {
+      nextArchivedAt = null;
+    }
+
     const [updated] = await db
       .update(notes)
       .set({
@@ -371,6 +388,8 @@ export async function updateNote(
           patch.clarificationQuestion === undefined
             ? existing.clarificationQuestion
             : patch.clarificationQuestion,
+        isArchived: nextIsArchived,
+        archivedAt: nextArchivedAt,
         contentHash: computeContentHash(`${nextType}|${nextSummary}|${nextOriginal}`),
         updatedAt: new Date(),
       })
@@ -383,6 +402,30 @@ export async function updateNote(
   }
 }
 
+export async function setNotesArchived(
+  userId: number,
+  noteIds: number[],
+  isArchived: boolean,
+) {
+  try {
+    const uniqueIds = Array.from(new Set(noteIds));
+    if (uniqueIds.length === 0) return [];
+    const now = new Date();
+    const updatedNotes = await db
+      .update(notes)
+      .set({
+        isArchived,
+        archivedAt: isArchived ? now : null,
+        updatedAt: now,
+      })
+      .where(and(eq(notes.userId, userId), inArray(notes.id, uniqueIds)))
+      .returning();
+    return updatedNotes;
+  } catch (error) {
+    wrapDbError('setNotesArchived', error);
+  }
+}
+
 export async function deleteNote(userId: number, noteId: number) {
   try {
     const [deleted] = await db
@@ -392,6 +435,37 @@ export async function deleteNote(userId: number, noteId: number) {
     return deleted ?? null;
   } catch (error) {
     wrapDbError('deleteNote', error);
+  }
+}
+
+export async function assignNotesToProject(userId: number, projectId: number, noteIds: number[]) {
+  try {
+    const uniqueIds = Array.from(new Set(noteIds));
+    if (uniqueIds.length === 0) return { projectFound: true, updatedNotes: [] };
+
+    const [proj] = await db
+      .select({ id: projects.id, name: projects.name })
+      .from(projects)
+      .where(and(eq(projects.id, projectId), eq(projects.userId, userId)))
+      .limit(1);
+
+    if (!proj) return { projectFound: false, updatedNotes: [] };
+
+    const updatedNotes = await db
+      .update(notes)
+      .set({ projectId, updatedAt: new Date() })
+      .where(and(eq(notes.userId, userId), inArray(notes.id, uniqueIds)))
+      .returning();
+
+    if (updatedNotes.length === 1) {
+      await appendProjectHistory(userId, projectId, `Привязана запись: «${updatedNotes[0].processedSummary}»`);
+    } else if (updatedNotes.length > 1) {
+      await appendProjectHistory(userId, projectId, `Привязано записей: ${updatedNotes.length}`);
+    }
+
+    return { projectFound: true, projectName: proj.name, updatedNotes };
+  } catch (error) {
+    wrapDbError('assignNotesToProject', error);
   }
 }
 

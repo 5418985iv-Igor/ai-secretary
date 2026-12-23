@@ -95,6 +95,8 @@ export interface NoteRecord {
   longitude: number | null;
   locationLabel: string | null;
   clarificationQuestion: string | null;
+  isArchived: boolean;
+  archivedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }

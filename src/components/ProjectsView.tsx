@@ -2,18 +2,23 @@ import { useState } from 'react';
 import { Check, Link2, Plus, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatDateRu, formatDateTimeRu, isTaskActive } from '../lib/utils';
+import { ThoughtCapture } from './ThoughtCapture';
 import {
   NOTE_TYPE_LABELS,
   PROJECT_STATUS_LABELS,
   TASK_STATUS_LABELS,
+  type CategoryRecord,
   type DecisionRecord,
   type NoteRecord,
   type ProjectRecord,
   type ProjectStatus,
   type TaskRecord,
+  type UserProfile,
 } from '../shared/types';
 
 interface ProjectsViewProps {
+  user: UserProfile;
+  categories: CategoryRecord[];
   projects: ProjectRecord[];
   notes: NoteRecord[];
   tasks: TaskRecord[];
@@ -24,6 +29,8 @@ interface ProjectsViewProps {
 }
 
 export function ProjectsView({
+  user,
+  categories,
   projects,
   notes,
   tasks,
@@ -47,12 +54,13 @@ export function ProjectsView({
 
   const selectedProject = projects.find((p) => p.id === selectedId) ?? projects[0] ?? null;
 
-  const projectNotes = selectedProject ? notes.filter((n) => n.projectId === selectedProject.id) : [];
+  const activeNotes = notes.filter((n) => !n.isArchived);
+  const projectNotes = selectedProject ? activeNotes.filter((n) => n.projectId === selectedProject.id) : [];
   const projectTasks = selectedProject ? tasks.filter((t) => t.projectId === selectedProject.id) : [];
   const projectDecisions = selectedProject
     ? decisions.filter((d) => d.projectId === selectedProject.id)
     : [];
-  const unlinkedNotes = notes.filter((n) => n.projectId === null).slice(0, 30);
+  const unlinkedNotes = activeNotes.filter((n) => n.projectId === null).slice(0, 30);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -189,7 +197,7 @@ export function ProjectsView({
           <div className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800">
             {projects.map((p) => {
               const pTasks = tasks.filter((t) => t.projectId === p.id && isTaskActive(t.status)).length;
-              const pNotes = notes.filter((n) => n.projectId === p.id).length;
+              const pNotes = activeNotes.filter((n) => n.projectId === p.id).length;
               const isSelected = selectedProject?.id === p.id;
               return (
                 <button
@@ -258,8 +266,19 @@ export function ProjectsView({
                 </div>
               </div>
 
+              {/* Dictate & Process directly into this project */}
+              <ThoughtCapture
+                user={user}
+                categories={categories}
+                projects={projects}
+                fixedProject={selectedProject}
+                variant="project"
+                onRefresh={onRefresh}
+                onToast={onToast}
+              />
+
               {/* Tasks */}
-              <div>
+              <div className="pt-2">
                 <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-3">
                   Связанные задачи ({projectTasks.length})
                 </h3>

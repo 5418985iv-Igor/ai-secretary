@@ -346,9 +346,9 @@ export default function App() {
   const isAdmin = data.user.role === 'admin';
   const navItems = BASE_NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
 
-  const notesCount = data.notes.length;
+  const notesCount = data.notes.filter((n) => !n.isArchived).length;
   const projectsCount = data.projects.length;
-  const ideasCount = data.notes.filter((n) => n.type === 'idea').length;
+  const ideasCount = data.notes.filter((n) => !n.isArchived && n.type === 'idea').length;
   const activeTaskCount = data.tasks.filter((t) => isTaskActive(t.status)).length;
   const overdueTaskCount = data.tasks.filter((t) => isTaskOverdue(t.dueDate, t.status)).length;
 
@@ -579,6 +579,8 @@ export default function App() {
 
           {activeTab === 'projects' && (
             <ProjectsView
+              user={data.user}
+              categories={data.categories}
               projects={data.projects}
               notes={data.notes}
               tasks={data.tasks}
@@ -642,7 +644,7 @@ export default function App() {
             { id: 'home', label: 'Главная', icon: Home },
             { id: 'tasks', label: 'Задачи', icon: CheckSquare },
             { id: 'notes', label: 'Записи', icon: NotebookPen },
-            { id: 'search', label: 'Поиск', icon: Search },
+            { id: 'projects', label: 'Проекты', icon: FolderKanban },
             { id: 'myday', label: 'Мой день', icon: Sun },
           ] as { id: TabId; label: string; icon: typeof Home }[]
         ).map((item) => {

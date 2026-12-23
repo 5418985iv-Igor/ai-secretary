@@ -33,6 +33,7 @@ import {
 import {
   addCategory,
   appendProjectHistory,
+  assignNotesToProject,
   createDecision,
   createNote,
   createProject,
@@ -44,6 +45,7 @@ import {
   getBootstrapData,
   removeCategory,
   saveDailyReview,
+  setNotesArchived,
   updateNote,
   updateProject,
   updateTask,
@@ -153,6 +155,8 @@ function serializeNote(n: {
   longitude: number | null;
   locationLabel: string | null;
   clarificationQuestion: string | null;
+  isArchived: boolean;
+  archivedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }) {
@@ -169,6 +173,8 @@ function serializeNote(n: {
     longitude: n.longitude,
     locationLabel: n.locationLabel,
     clarificationQuestion: n.clarificationQuestion,
+    isArchived: Boolean(n.isArchived),
+    archivedAt: n.archivedAt ? n.archivedAt.toISOString() : null,
     createdAt: n.createdAt.toISOString(),
     updatedAt: n.updatedAt.toISOString(),
   };
@@ -272,6 +278,7 @@ const captureSchema = z.object({
   locationLabel: z.string().max(200).nullable().optional(),
   clientDate: z.string().max(20).optional(),
   parentNoteId: z.number().int().positive().nullable().optional(),
+  projectId: z.number().int().positive().nullable().optional(),
 });
 
 const createNoteSchema = z.object({
@@ -284,6 +291,7 @@ const createNoteSchema = z.object({
   latitude: z.number().finite().min(-90).max(90).nullable().optional(),
   longitude: z.number().finite().min(-180).max(180).nullable().optional(),
   locationLabel: z.string().max(200).nullable().optional(),
+  isArchived: z.boolean().optional(),
   skipDuplicateCheck: z.boolean().optional(),
 });
 
@@ -295,6 +303,12 @@ const updateNoteSchema = z.object({
   tags: z.array(z.string().trim().max(50)).max(20).optional(),
   projectId: z.number().int().positive().nullable().optional(),
   clarificationQuestion: z.string().max(500).nullable().optional(),
+  isArchived: z.boolean().optional(),
+});
+
+const archiveNotesSchema = z.object({
+  noteIds: z.array(z.number().int().positive()).min(1).max(500),
+  isArchived: z.boolean(),
 });
 
 const createTaskSchema = z.object({
@@ -374,6 +388,8 @@ const importBackupSchema = z.object({
         latitude: z.number().nullable().optional(),
         longitude: z.number().nullable().optional(),
         locationLabel: z.string().nullable().optional(),
+        isArchived: z.boolean().optional(),
+        archivedAt: z.string().nullable().optional(),
       }),
     )
     .optional(),
@@ -896,9 +912,30 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
     const workspace = await getBootstrapData(user.id);
     const { todayIso, weekdayRu } = getTodayInfo(parsed.data.clientDate);
 
+    // If user explicitly selected a project in the UI, validate ownership and bind all output to it.
+    let lockedProject: { id: number; name: string } | null = null;
+    if (parsed.data.projectId != null) {
+      const found = workspace.projects.find((p) => p.id === parsed.data.projectId);
+      if (!found) {
+        res.status(404).json({ error: 'Выбранный проект не найден.' });
+        return;
+      }
+      lockedProject = { id: found.id, name: found.name };
+    }
+
     // Deterministically check if the message starts with an explicit project directive,
     // e.g. "проект вентиль и какой-то текст". Matches ONLY existing projects.
-    const explicitMatch = matchExplicitProjectDirective(parsed.data.text, workspace.projects);
+    const explicitMatch = lockedProject
+      ? (() => {
+          const selfMatch = matchExplicitProjectDirective(parsed.data.text, [lockedProject]);
+          return {
+            hasDirective: selfMatch.hasDirective,
+            project: lockedProject,
+            cleanedText: selfMatch.project && selfMatch.cleanedText ? selfMatch.cleanedText : parsed.data.text,
+            unmatchedHint: null,
+          };
+        })()
+      : matchExplicitProjectDirective(parsed.data.text, workspace.projects);
     const textForAnalysis =
       explicitMatch.project && explicitMatch.cleanedText
         ? explicitMatch.cleanedText
@@ -915,13 +952,16 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
         status: p.status,
         goal: p.goal,
       })),
-      recentNotes: workspace.notes.slice(0, 20).map((n) => ({
-        id: n.id,
-        summary: n.processedSummary,
-        category: n.category,
-        type: n.type,
-        projectId: n.projectId,
-      })),
+      recentNotes: workspace.notes
+        .filter((n) => !n.isArchived)
+        .slice(0, 20)
+        .map((n) => ({
+          id: n.id,
+          summary: n.processedSummary,
+          category: n.category,
+          type: n.type,
+          projectId: n.projectId,
+        })),
       activeTasks: workspace.tasks
         .filter((t) => t.status === 'new' || t.status === 'in_progress' || t.status === 'deferred')
         .map((t) => ({ id: t.id, title: t.title, status: t.status, dueDate: t.dueDate })),
@@ -929,7 +969,7 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
       explicitProject: explicitMatch.project
         ? { id: explicitMatch.project.id, name: explicitMatch.project.name }
         : null,
-      unmatchedProjectDirective: explicitMatch.hasDirective && !explicitMatch.project,
+      unmatchedProjectDirective: !lockedProject && explicitMatch.hasDirective && !explicitMatch.project,
     });
 
     const captureGroupId = crypto.randomUUID();
@@ -940,8 +980,8 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
     const skippedDuplicates: { text: string; reason: string }[] = [];
     const autoLinkedProjectNames = new Set<string>();
     let sawUnmatchedItemDirective: string | null =
-      explicitMatch.hasDirective && !explicitMatch.project ? explicitMatch.unmatchedHint : null;
-    let hasUnmatchedDirective = explicitMatch.hasDirective && !explicitMatch.project;
+      !lockedProject && explicitMatch.hasDirective && !explicitMatch.project ? explicitMatch.unmatchedHint : null;
+    let hasUnmatchedDirective = !lockedProject && explicitMatch.hasDirective && !explicitMatch.project;
 
     const validProjectIds = new Set(workspace.projects.map((p) => p.id));
     const projectById = new Map(workspace.projects.map((p) => [p.id, p]));
@@ -977,14 +1017,17 @@ app.post('/api/ai/capture', requireAuth, async (req: AuthRequest, res: Response)
       const itemRawExcerpt = (item.originalExcerpt || textForAnalysis).trim();
 
       // Also support explicit "проект <название> ..." on individual items inside a multi-note capture
-      const itemMatch = matchExplicitProjectDirective(itemRawExcerpt, workspace.projects);
-      const itemExplicitProject = itemMatch.project ?? explicitMatch.project ?? null;
-      const itemHasUnmatchedDirective =
-        itemMatch.hasDirective && !itemMatch.project
+      const itemMatch = lockedProject
+        ? { hasDirective: false, project: lockedProject, cleanedText: itemRawExcerpt, unmatchedHint: null }
+        : matchExplicitProjectDirective(itemRawExcerpt, workspace.projects);
+      const itemExplicitProject = lockedProject ?? itemMatch.project ?? explicitMatch.project ?? null;
+      const itemHasUnmatchedDirective = lockedProject
+        ? false
+        : itemMatch.hasDirective && !itemMatch.project
           ? true
           : !itemMatch.project && explicitMatch.hasDirective && !explicitMatch.project;
 
-      if (itemMatch.hasDirective && !itemMatch.project) {
+      if (!lockedProject && itemMatch.hasDirective && !itemMatch.project) {
         hasUnmatchedDirective = true;
         if (!sawUnmatchedItemDirective && itemMatch.unmatchedHint) {
           sawUnmatchedItemDirective = itemMatch.unmatchedHint;
@@ -1147,8 +1190,15 @@ app.post('/api/notes', requireAuth, async (req: AuthRequest, res: Response) => {
     let unmatchedProjectHint: string | null = null;
     let unmatchedDirective = false;
 
-    if (!resolvedProjectId) {
-      const workspace = await getBootstrapData(user.id);
+    const workspace = await getBootstrapData(user.id);
+    if (resolvedProjectId) {
+      const explicitProj = workspace.projects.find((p) => p.id === resolvedProjectId);
+      if (!explicitProj) {
+        res.status(404).json({ error: 'Выбранный проект не найден.' });
+        return;
+      }
+      matchedProjectName = explicitProj.name;
+    } else {
       const match = matchExplicitProjectDirective(parsed.data.originalText, workspace.projects);
       if (match.project) {
         resolvedProjectId = match.project.id;
@@ -1174,6 +1224,7 @@ app.post('/api/notes', requireAuth, async (req: AuthRequest, res: Response) => {
       latitude: parsed.data.latitude ?? null,
       longitude: parsed.data.longitude ?? null,
       locationLabel: parsed.data.locationLabel ?? null,
+      isArchived: parsed.data.isArchived ?? false,
       skipDuplicateCheck: parsed.data.skipDuplicateCheck,
     });
     if (result.duplicate) {
@@ -1220,6 +1271,34 @@ app.patch('/api/notes/:id', requireAuth, async (req: AuthRequest, res: Response)
     res.json({ note: serializeNote(updated) });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Ошибка обновления заметки.' });
+  }
+});
+
+app.post('/api/notes/archive', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = archiveNotesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Выберите хотя бы одну запись для архивации.' });
+    return;
+  }
+  try {
+    const user = resolveUser(req);
+    const updatedNotes = await setNotesArchived(
+      user.id,
+      parsed.data.noteIds,
+      parsed.data.isArchived,
+    );
+    if (updatedNotes.length === 0) {
+      res.status(404).json({ error: 'Выбранные записи не найдены.' });
+      return;
+    }
+    res.json({
+      updatedCount: updatedNotes.length,
+      notes: updatedNotes.map(serializeNote),
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Ошибка изменения архивного статуса записей.',
+    });
   }
 });
 
@@ -1390,6 +1469,35 @@ app.post('/api/projects/:id/link-note', requireAuth, async (req: AuthRequest, re
   }
 });
 
+app.post('/api/projects/:id/link-notes', requireAuth, async (req: AuthRequest, res: Response) => {
+  const projectId = parsePositiveId(req.params.id);
+  const parsed = z
+    .object({ noteIds: z.array(z.number().int().positive()).min(1).max(200) })
+    .safeParse(req.body);
+  if (!projectId || !parsed.success) {
+    res.status(400).json({ error: 'Выберите проект и хотя бы одну запись.' });
+    return;
+  }
+  try {
+    const user = resolveUser(req);
+    const result = await assignNotesToProject(user.id, projectId, parsed.data.noteIds);
+    if (!result.projectFound) {
+      res.status(404).json({ error: 'Проект не найден или недоступен.' });
+      return;
+    }
+    if (result.updatedNotes.length === 0) {
+      res.status(404).json({ error: 'Выбранные записи не найдены.' });
+      return;
+    }
+    res.json({
+      updatedCount: result.updatedNotes.length,
+      notes: result.updatedNotes.map(serializeNote),
+    });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Ошибка привязки записей к проекту.' });
+  }
+});
+
 // Decision CRUD
 app.post('/api/decisions', requireAuth, async (req: AuthRequest, res: Response) => {
   const parsed = createDecisionSchema.safeParse(req.body);
@@ -1511,7 +1619,7 @@ app.post('/api/ai/daily-review', requireAuth, async (req: AuthRequest, res: Resp
       .map((t) => ({ id: t.id, title: t.title, status: t.status, priority: t.priority, dueDate: t.dueDate }));
 
     const todayNotes = workspace.notes
-      .filter((n) => n.createdAt.slice(0, 10) === todayIso)
+      .filter((n) => !n.isArchived && n.createdAt.slice(0, 10) === todayIso)
       .map((n) => ({ id: n.id, summary: n.processedSummary, type: n.type, category: n.category }));
     const todayDecisions = workspace.decisions
       .filter((d) => d.createdAt.slice(0, 10) === todayIso)
@@ -1631,6 +1739,8 @@ app.post('/api/import', requireAuth, async (req: AuthRequest, res: Response) => 
         latitude: n.latitude ?? null,
         longitude: n.longitude ?? null,
         locationLabel: n.locationLabel ?? null,
+        isArchived: Boolean(n.isArchived),
+        archivedAt: n.archivedAt && !Number.isNaN(Date.parse(n.archivedAt)) ? new Date(n.archivedAt) : null,
       });
       if (n.id) noteMap.set(n.id, result.note.id);
       if (result.duplicate) stats.skipped++;

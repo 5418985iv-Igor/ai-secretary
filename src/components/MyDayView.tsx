@@ -50,8 +50,9 @@ export function MyDayView({
     (t) => t.dueDate && t.dueDate > today && t.dueDate <= weekEnd,
   );
   const undatedTasks = activeTasks.filter((t) => !t.dueDate).slice(0, 8);
-  const reminders = notes.filter((n) => n.type === 'reminder').slice(0, 6);
-  const latestNotes = notes.slice(0, 6);
+  const activeNotes = notes.filter((n) => !n.isArchived);
+  const reminders = activeNotes.filter((n) => n.type === 'reminder').slice(0, 6);
+  const latestNotes = activeNotes.slice(0, 6);
 
   const handleGenerateReview = async () => {
     setGenerating(true);

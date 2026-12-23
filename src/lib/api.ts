@@ -192,6 +192,7 @@ export const api = {
     longitude?: number | null;
     locationLabel?: string | null;
     parentNoteId?: number | null;
+    projectId?: number | null;
   }): Promise<CaptureResult> {
     const res = await authFetch('/api/ai/capture', {
       method: 'POST',
@@ -234,11 +235,23 @@ export const api = {
       tags: string[];
       projectId: number | null;
       clarificationQuestion: string | null;
+      isArchived: boolean;
     }>,
   ): Promise<{ note: NoteRecord }> {
     const res = await authFetch(`/api/notes/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async setNotesArchived(
+    noteIds: number[],
+    isArchived: boolean,
+  ): Promise<{ updatedCount: number; notes: NoteRecord[] }> {
+    const res = await authFetch('/api/notes/archive', {
+      method: 'POST',
+      body: JSON.stringify({ noteIds, isArchived }),
     });
     return parseJsonOrThrow(res);
   },
@@ -329,6 +342,17 @@ export const api = {
     const res = await authFetch(`/api/projects/${projectId}/link-note`, {
       method: 'POST',
       body: JSON.stringify({ noteId }),
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async linkNotesToProject(
+    projectId: number,
+    noteIds: number[],
+  ): Promise<{ updatedCount: number; notes: NoteRecord[] }> {
+    const res = await authFetch(`/api/projects/${projectId}/link-notes`, {
+      method: 'POST',
+      body: JSON.stringify({ noteIds }),
     });
     return parseJsonOrThrow(res);
   },

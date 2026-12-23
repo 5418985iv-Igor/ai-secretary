@@ -168,6 +168,8 @@ export const notes = pgTable('notes', {
   longitude: doublePrecision('longitude'),
   locationLabel: text('location_label'),
   clarificationQuestion: text('clarification_question'),
+  isArchived: boolean('is_archived').notNull().default(false),
+  archivedAt: timestamp('archived_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
