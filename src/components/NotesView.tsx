@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Edit3,
+  FileSpreadsheet,
   FolderKanban,
   FolderPlus,
   ListChecks,
@@ -17,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { exportNotesToExcel } from '../lib/exportNotes';
 import { formatDateTimeRu } from '../lib/utils';
 import {
   NOTE_TYPE_LABELS,
@@ -83,6 +85,7 @@ export function NotesView({
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [assignBusy, setAssignBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
 
   // Mobile long-press gesture refs
   const longPressTimerRef = useRef<number | null>(null);
@@ -450,6 +453,30 @@ export function NotesView({
     }
   };
 
+  const handleExportSelected = async () => {
+    if (selectedNotes.length === 0 || exportBusy) return;
+    setExportBusy(true);
+    try {
+      await exportNotesToExcel(selectedNotes, projects, {
+        filePrefix: ideasOnly ? 'Идеи' : 'Мои_записи',
+        sheetName: ideasOnly ? 'Идеи' : 'Мои записи',
+      });
+      onToast(
+        selectedNotes.length === 1
+          ? 'Запись экспортирована в Excel.'
+          : `Экспортировано в Excel: ${formatNotesCount(selectedNotes.length)}.`,
+        'success',
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Не удалось экспортировать записи в Excel.',
+        'error',
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
   const handleCreateTaskFromNote = async (note: NoteRecord) => {
     setBusyId(note.id);
     try {
@@ -472,7 +499,7 @@ export function NotesView({
   };
 
   return (
-    <div className={`space-y-5 sm:space-y-6 ${isSelecting ? 'pb-16 sm:pb-0' : ''}`}>
+    <div className={`space-y-5 sm:space-y-6 ${isSelecting ? 'pb-28 sm:pb-0' : ''}`}>
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
           {ideasOnly ? 'Идеи' : 'Мои записи'}
@@ -604,6 +631,15 @@ export function NotesView({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleExportSelected()}
+              disabled={selectedIds.size === 0 || exportBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-emerald-300 dark:border-emerald-800/80 bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{exportBusy ? 'Экспорт…' : 'Экспорт в Excel'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleBulkArchive(!shouldRestoreSelection)}
@@ -855,32 +891,52 @@ export function NotesView({
       {/* Mobile sticky selection bar (only appears when user activates selection mode) */}
       {isSelecting && (
         <div className="sm:hidden fixed bottom-14 inset-x-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-4 py-2.5 shadow-lg">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <button
-                type="button"
-                onClick={clearSelection}
-                className="p-1.5 -ml-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                aria-label="Отменить выбор"
-              >
-                <X className="w-5 h-5" />
-              </button>
-              <span className="text-sm font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                Выбрано: {selectedIds.size}
-              </span>
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={clearSelection}
+                  className="p-1.5 -ml-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  aria-label="Отменить выбор"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+                <span className="text-sm font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                  Выбрано: {selectedIds.size}
+                </span>
+              </div>
+              {filtered.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleSelectAllFiltered}
+                  className="text-xs font-medium text-blue-600 dark:text-blue-400 cursor-pointer whitespace-nowrap"
+                >
+                  {allFilteredSelected ? 'Снять все' : 'Выбрать все'}
+                </button>
+              )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleExportSelected()}
+                disabled={selectedIds.size === 0 || exportBusy}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border border-emerald-300 dark:border-emerald-800/80 bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 cursor-pointer disabled:opacity-40 whitespace-nowrap min-h-[38px]"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{exportBusy ? 'Экспорт…' : 'В Excel'}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => void handleBulkArchive(!shouldRestoreSelection)}
                 disabled={selectedIds.size === 0 || assignBusy}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-40 whitespace-nowrap min-h-[38px]"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-40 whitespace-nowrap min-h-[38px]"
               >
                 {shouldRestoreSelection ? (
-                  <ArchiveRestore className="w-3.5 h-3.5" aria-hidden="true" />
+                  <ArchiveRestore className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 ) : (
-                  <Archive className="w-3.5 h-3.5" aria-hidden="true" />
+                  <Archive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 )}
                 <span>{shouldRestoreSelection ? 'Из архива' : 'В архив'}</span>
               </button>
@@ -888,9 +944,9 @@ export function NotesView({
                 type="button"
                 onClick={() => openProjectModal(Array.from(selectedIds))}
                 disabled={selectedIds.size === 0 || assignBusy}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white dark:bg-blue-600 cursor-pointer disabled:opacity-40 whitespace-nowrap min-h-[38px]"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white dark:bg-blue-600 cursor-pointer disabled:opacity-40 whitespace-nowrap min-h-[38px]"
               >
-                <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                <FolderPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>В проект</span>
               </button>
             </div>
