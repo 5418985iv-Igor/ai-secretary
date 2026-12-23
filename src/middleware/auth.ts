@@ -2,8 +2,8 @@ import type { Request, Response, NextFunction } from 'express';
 import { getActiveSessionUser } from '../db/adminQueries.ts';
 import type { users } from '../db/schema.ts';
 import {
-  SESSION_COOKIE_NAME,
-  getSessionCookieOptions,
+  clearAllSessionCookies,
+  extractSessionTokens,
   isAllowedRequestOrigin,
 } from '../server/emailAuth.ts';
 
@@ -59,20 +59,28 @@ export const requireAuth = async (
 ): Promise<void> => {
   if (!verifyCsrfIfMutation(req, res)) return;
 
-  const rawToken =
-    typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-      ? (req.cookies[SESSION_COOKIE_NAME] as string)
-      : undefined;
+  const tokens = extractSessionTokens(req);
 
-  if (!rawToken) {
+  if (tokens.length === 0) {
     res.status(401).json({ error: 'Требуется авторизация по email и паролю.', code: 'UNAUTHENTICATED' });
     return;
   }
 
   try {
-    const result = await getActiveSessionUser(rawToken);
+    let result: Awaited<ReturnType<typeof getActiveSessionUser>> = null;
+    for (const token of tokens) {
+      const candidate = await getActiveSessionUser(token);
+      if (candidate && !candidate.revokedReason) {
+        result = candidate;
+        break;
+      }
+      if (candidate && !result) {
+        result = candidate;
+      }
+    }
+
     if (!result) {
-      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+      clearAllSessionCookies(res);
       res.status(401).json({
         error: 'Сессия недействительна или истекла. Войдите снова.',
         code: 'SESSION_EXPIRED',
@@ -81,7 +89,7 @@ export const requireAuth = async (
     }
 
     if (result.revokedReason === 'USER_BLOCKED') {
-      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+      clearAllSessionCookies(res);
       res.status(403).json({
         error: 'Ваш аккаунт заблокирован администратором.',
         code: 'USER_BLOCKED',
@@ -90,7 +98,7 @@ export const requireAuth = async (
     }
 
     if (result.revokedReason === 'ACCESS_REVOKED') {
-      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+      clearAllSessionCookies(res);
       res.status(403).json({
         error: 'Ваш email удалён из белого списка. Доступ отозван.',
         code: 'ACCESS_REVOKED',

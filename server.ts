@@ -70,7 +70,10 @@ import {
   SESSION_COOKIE_NAME,
   buildAuthConfigStatus,
   checkRateLimit,
+  clearAllSessionCookies,
+  clearLegacySessionCookies,
   extractClientIp,
+  extractSessionTokens,
   extractUserAgent,
   getSessionCookieOptions,
   hashPassword,
@@ -551,19 +554,27 @@ app.get('/api/auth/config', async (_req: Request, res: Response) => {
 app.get('/api/auth/me', async (req: Request, res: Response) => {
   try {
     const config = await getAuthConfigStatus();
-    const rawToken =
-      typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-        ? (req.cookies[SESSION_COOKIE_NAME] as string)
-        : undefined;
+    const tokens = extractSessionTokens(req);
 
-    if (!rawToken) {
+    if (tokens.length === 0) {
       res.json({ authenticated: false, user: null, config, currentSessionId: null });
       return;
     }
 
-    const result = await getActiveSessionUser(rawToken);
+    let result: Awaited<ReturnType<typeof getActiveSessionUser>> = null;
+    for (const token of tokens) {
+      const candidate = await getActiveSessionUser(token);
+      if (candidate && !candidate.revokedReason) {
+        result = candidate;
+        break;
+      }
+      if (candidate && !result) {
+        result = candidate;
+      }
+    }
+
     if (!result || result.revokedReason) {
-      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+      clearAllSessionCookies(res);
       res.json({
         authenticated: false,
         user: null,
@@ -791,6 +802,7 @@ app.post('/api/auth/verify-code', requireCsrfOrigin, async (req: Request, res: R
     }
 
     const session = await createUserSession(dbUser.id, getSessionMeta(req));
+    clearLegacySessionCookies(res);
     res.cookie(SESSION_COOKIE_NAME, session.rawToken, getSessionCookieOptions(true));
     res.json({
       user: toUserProfile(dbUser),
@@ -983,6 +995,7 @@ app.post('/api/auth/password-reset/confirm', requireCsrfOrigin, async (req: Requ
     resetRateLimit(`pwd:${email}`);
 
     const session = await createUserSession(updatedUser.id, getSessionMeta(req));
+    clearLegacySessionCookies(res);
     res.cookie(SESSION_COOKIE_NAME, session.rawToken, getSessionCookieOptions(true));
     res.json({
       user: toUserProfile(updatedUser),
@@ -1064,7 +1077,7 @@ app.delete('/api/auth/sessions/:id', requireAuth, async (req: AuthRequest, res: 
 
     const loggedOutCurrent = req.authSessionId === sessionId;
     if (loggedOutCurrent) {
-      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+      clearAllSessionCookies(res);
     }
     res.json({ ok: true, revokedId: sessionId, loggedOutCurrent });
   } catch (error) {
@@ -1095,7 +1108,7 @@ app.post('/api/auth/sessions/revoke-all', requireAuth, async (req: AuthRequest, 
   try {
     const user = resolveUser(req);
     const revokedCount = await revokeAllUserSessions(user.id, user);
-    res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+    clearAllSessionCookies(res);
     res.json({ ok: true, revokedCount, loggedOutCurrent: true });
   } catch (error) {
     console.error('POST /api/auth/sessions/revoke-all error:', error);
@@ -1105,12 +1118,11 @@ app.post('/api/auth/sessions/revoke-all', requireAuth, async (req: AuthRequest, 
 
 app.post('/api/auth/logout', requireCsrfOrigin, async (req: Request, res: Response) => {
   try {
-    const rawToken =
-      typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-        ? (req.cookies[SESSION_COOKIE_NAME] as string)
-        : undefined;
-    await revokeSessionByToken(rawToken);
-    res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+    const tokens = extractSessionTokens(req);
+    for (const token of tokens) {
+      await revokeSessionByToken(token);
+    }
+    clearAllSessionCookies(res);
     res.json({ ok: true });
   } catch (error) {
     console.error('POST /api/auth/logout error:', error);
@@ -1371,7 +1383,7 @@ app.delete('/api/admin/users/:id/sessions/:sessionId', requireAuth, requireAdmin
     }
     const loggedOutCurrent = actor.id === userId && req.authSessionId === sessionId;
     if (loggedOutCurrent) {
-      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+      clearAllSessionCookies(res);
     }
     res.json({ ok: true, revokedId: sessionId, loggedOutCurrent });
   } catch (error) {
@@ -1390,7 +1402,7 @@ app.post('/api/admin/users/:id/sessions/revoke-all', requireAuth, requireAdmin, 
     const revokedCount = await revokeAllUserSessions(userId, actor);
     const loggedOutCurrent = actor.id === userId;
     if (loggedOutCurrent) {
-      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+      clearAllSessionCookies(res);
     }
     res.json({ ok: true, revokedCount, loggedOutCurrent });
   } catch (error) {

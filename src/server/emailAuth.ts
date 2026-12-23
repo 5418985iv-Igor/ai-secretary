@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { CookieOptions, Request } from 'express';
+import type { CookieOptions, Request, Response } from 'express';
 import { getInitialAdminEmail, normalizeEmail } from '../db/migrate.ts';
 import type { AuthConfigStatus, VerificationPurpose } from '../shared/types.ts';
 import { getSmtpConfig } from './mailer.ts';
@@ -62,6 +62,83 @@ export function getSessionCookieOptions(withMaxAge = true): CookieOptions {
     path: '/',
     ...(withMaxAge ? { maxAge: SESSION_TTL_MS } : {}),
   };
+}
+
+/**
+ * Extracts all values for the session cookie from the raw Cookie header.
+ * Prevents a stale duplicate cookie (e.g., an old unpartitioned `sid` alongside a new
+ * `Partitioned` `sid`) from shadowing a newly created valid session.
+ */
+export function extractSessionTokens(req: Request): string[] {
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  const push = (raw: string | undefined) => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    tokens.push(trimmed);
+  };
+
+  const cookieHeader = req.headers.cookie;
+  if (typeof cookieHeader === 'string' && cookieHeader.length > 0) {
+    const prefix = `${SESSION_COOKIE_NAME}=`;
+    for (const part of cookieHeader.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed.startsWith(prefix)) continue;
+      const rawVal = trimmed.slice(prefix.length);
+      try {
+        push(decodeURIComponent(rawVal));
+      } catch {
+        push(rawVal);
+      }
+    }
+  }
+
+  const parsed = req.cookies?.[SESSION_COOKIE_NAME];
+  if (typeof parsed === 'string') {
+    push(parsed);
+  }
+
+  return tokens;
+}
+
+/**
+ * Clears stale session cookie variants that differ from the current attribute set
+ * (for example, unpartitioned or non-Secure cookies left over from earlier deployments).
+ */
+export function clearLegacySessionCookies(res: Response): void {
+  const secure = isHttpsApp();
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    secure: false,
+    sameSite: 'lax',
+    path: '/',
+  });
+  if (secure) {
+    res.clearCookie(SESSION_COOKIE_NAME, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/',
+    });
+  } else {
+    res.clearCookie(SESSION_COOKIE_NAME, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      partitioned: true,
+      path: '/',
+    });
+  }
+}
+
+/**
+ * Clears both current and legacy session cookie variants.
+ */
+export function clearAllSessionCookies(res: Response): void {
+  clearLegacySessionCookies(res);
+  res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
 }
 
 export function isAllowedRequestOrigin(
