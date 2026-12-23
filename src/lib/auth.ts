@@ -1,11 +1,8 @@
 /**
- * Client-side auth helpers for self-hosted Google OAuth 2.0 + HttpOnly cookie sessions.
- * No tokens, secrets, or roles are ever stored in localStorage or sessionStorage.
+ * Client-side auth helpers for email + password + numeric verification code
+ * with HttpOnly cookie server-side sessions.
+ * No tokens, secrets, passwords, or roles are ever stored in localStorage or sessionStorage.
  */
-
-export function isTrustedOAuthOrigin(origin: string): boolean {
-  return origin === window.location.origin;
-}
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
@@ -20,36 +17,39 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   });
 }
 
-export async function requestGoogleAuthUrl(): Promise<string> {
-  const res = await authFetch('/api/auth/google/url');
-  const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
-  if (!res.ok || !data.url) {
-    throw new Error(data.error || 'Не удалось получить ссылку авторизации Google.');
-  }
-  return data.url;
-}
-
 export function mapAuthErrorMessage(errorCode?: string | null, fallback?: string | null): string {
   switch (errorCode) {
     case 'not_allowed':
-      return fallback || 'Доступ запрещён. Ваш Gmail-адрес не добавлен в белый список — обратитесь к администратору.';
+      return fallback || 'Доступ запрещён. Ваш email не добавлен в белый список — обратитесь к администратору.';
     case 'user_blocked':
+    case 'USER_BLOCKED':
       return 'Ваш аккаунт заблокирован администратором.';
     case 'ACCESS_REVOKED':
       return 'Ваш email удалён из белого списка. Доступ к приложению отозван.';
-    case 'USER_BLOCKED':
-      return 'Ваш аккаунт заблокирован администратором.';
-    case 'sub_mismatch':
-      return 'Этот email уже привязан к другому аккаунту Google. Обратитесь к администратору.';
-    case 'email_unverified':
-      return 'Ваш email-адрес не подтверждён в Google.';
-    case 'oauth_not_configured':
-      return fallback || 'Авторизация Google OAuth ещё не настроена на сервере.';
-    case 'invalid_state':
-      return 'Ошибка проверки безопасности при входе. Попробуйте нажать кнопку ещё раз.';
-    case 'access_denied':
-      return 'Вход через Google отменён.';
+    case 'SESSION_EXPIRED':
+      return 'Сессия истекла или была завершена. Войдите снова.';
+    case 'SMTP_NOT_CONFIGURED':
+      return fallback || 'Отправка писем с кодом подтверждения ещё не настроена на сервере.';
+    case 'MAIL_SEND_FAILED':
+      return fallback || 'Не удалось отправить письмо с кодом. Проверьте настройки SMTP.';
+    case 'INVALID_CREDENTIALS':
+      return 'Неверный email или пароль.';
+    case 'ALREADY_REGISTERED':
+      return fallback || 'Этот email уже зарегистрирован. Выполните вход или сбросьте пароль.';
+    case 'NEEDS_PASSWORD_SETUP':
+      return fallback || 'Для этого аккаунта ещё не задан пароль. Перейдите в «Регистрация» и подтвердите email.';
+    case 'NEEDS_REGISTRATION':
+      return fallback || 'Учётная запись не найдена. Зарегистрируйтесь с этим email.';
+    case 'INVALID_CODE':
+    case 'INVALID_CODE_FORMAT':
+    case 'CODE_EXPIRED':
+    case 'CODE_NOT_FOUND':
+    case 'CODE_TOO_MANY_ATTEMPTS':
+    case 'CODE_COOLDOWN':
+    case 'RATE_LIMITED':
+    case 'LOGIN_LOCKED':
+      return fallback || 'Не удалось проверить код подтверждения.';
     default:
-      return fallback || 'Не удалось выполнить вход через Google. Попробуйте ещё раз.';
+      return fallback || 'Не удалось выполнить вход. Попробуйте ещё раз.';
   }
 }

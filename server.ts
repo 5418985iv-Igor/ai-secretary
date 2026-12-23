@@ -16,19 +16,32 @@ import { closePool } from './src/db/index.ts';
 import {
   AuthDomainError,
   addAllowedEmail,
+  assertEmailWhitelistedForAuth,
+  consumeEmailVerificationCode,
   createUserSession,
   deleteAdminUser,
   deleteAllowedEmail,
+  finalizeEmailLogin,
+  finalizeEmailRegistration,
+  findUserById,
   getActiveSessionUser,
+  getActiveVerificationChallenge,
+  hasAnyActiveAdmin,
+  invalidatePendingVerificationCode,
+  issueEmailVerificationCode,
   listAdminUsersAndWhitelist,
   listAuditLogs,
-  resolveOrCreateGoogleUser,
+  listUserSessions,
+  revokeAllUserSessions,
+  revokeOtherUserSessions,
   revokeSessionByToken,
+  revokeUserSessionById,
   toUserProfile,
   updateAdminUserDetails,
   updateAdminUserRole,
   updateAdminUserStatus,
   updateAllowedEmail,
+  updateUserPassword,
 } from './src/db/adminQueries.ts';
 import {
   addCategory,
@@ -52,16 +65,20 @@ import {
   updateUserSettings,
 } from './src/db/queries.ts';
 import {
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
   SESSION_COOKIE_NAME,
-  STATE_COOKIE_NAME,
-  consumeOAuthState,
-  createGoogleAuthorizationUrl,
-  exchangeAndVerifyGoogleCode,
-  getAuthConfigStatus,
+  buildAuthConfigStatus,
+  checkRateLimit,
+  extractClientIp,
+  extractUserAgent,
   getSessionCookieOptions,
-  getStateCookieOptions,
-  renderOAuthCallbackHtml,
-} from './src/server/oauth.ts';
+  hashPassword,
+  parseDeviceLabel,
+  resetRateLimit,
+  verifyPassword,
+} from './src/server/emailAuth.ts';
+import { sendVerificationCodeEmail } from './src/server/mailer.ts';
 import {
   AIServiceError,
   analyzeCaptureText,
@@ -425,8 +442,101 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // =============================================================================
-// Google OAuth 2.0 & Server-Side Session Routes
+// Email + Password + Numeric OTP Verification & Session Management Routes
 // =============================================================================
+
+const verificationPurposeEnum = z.enum(['register', 'login', 'reset_password']);
+
+const registerSchema = z.object({
+  email: z.string().trim().email('Укажите корректный адрес электронной почты.').max(254),
+  name: z.string().trim().max(150).optional().nullable(),
+  password: z
+    .string()
+    .min(PASSWORD_MIN_LENGTH, `Пароль должен содержать минимум ${PASSWORD_MIN_LENGTH} символов.`)
+    .max(PASSWORD_MAX_LENGTH, `Пароль не должен превышать ${PASSWORD_MAX_LENGTH} символов.`),
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email('Укажите корректный адрес электронной почты.').max(254),
+  password: z.string().min(1, 'Введите пароль.').max(PASSWORD_MAX_LENGTH),
+});
+
+const verifyCodeSchema = z.object({
+  email: z.string().trim().email('Укажите корректный адрес электронной почты.').max(254),
+  purpose: z.enum(['register', 'login']),
+  code: z.string().trim().regex(/^\d{6}$/, 'Введите 6-значный числовой код из письма.'),
+});
+
+const resendCodeSchema = z.object({
+  email: z.string().trim().email('Укажите корректный адрес электронной почты.').max(254),
+  purpose: verificationPurposeEnum,
+});
+
+const passwordResetRequestSchema = z.object({
+  email: z.string().trim().email('Укажите корректный адрес электронной почты.').max(254),
+});
+
+const passwordResetConfirmSchema = z.object({
+  email: z.string().trim().email('Укажите корректный адрес электронной почты.').max(254),
+  code: z.string().trim().regex(/^\d{6}$/, 'Введите 6-значный числовой код из письма.'),
+  newPassword: z
+    .string()
+    .min(PASSWORD_MIN_LENGTH, `Пароль должен содержать минимум ${PASSWORD_MIN_LENGTH} символов.`)
+    .max(PASSWORD_MAX_LENGTH, `Пароль не должен превышать ${PASSWORD_MAX_LENGTH} символов.`),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Введите текущий пароль.').max(PASSWORD_MAX_LENGTH),
+  newPassword: z
+    .string()
+    .min(PASSWORD_MIN_LENGTH, `Новый пароль должен содержать минимум ${PASSWORD_MIN_LENGTH} символов.`)
+    .max(PASSWORD_MAX_LENGTH, `Пароль не должен превышать ${PASSWORD_MAX_LENGTH} символов.`),
+  revokeOtherSessions: z.boolean().optional(),
+});
+
+function getSessionMeta(req: Request) {
+  const userAgent = extractUserAgent(req);
+  return {
+    userAgent,
+    ipAddress: extractClientIp(req),
+    deviceLabel: parseDeviceLabel(userAgent),
+  };
+}
+
+function enforceIpRateLimit(req: Request, res: Response, bucket: string, max = 15): boolean {
+  const ip = extractClientIp(req) || 'unknown';
+  const check = checkRateLimit(`ip:${bucket}:${ip}`, max, 60_000);
+  if (!check.allowed) {
+    res.status(429).json({
+      error: `Слишком много попыток. Повторите через ${check.retryAfterSeconds} сек.`,
+      code: 'RATE_LIMITED',
+    });
+    return false;
+  }
+  return true;
+}
+
+async function getAuthConfigStatus() {
+  let hasActiveAdmin = false;
+  try {
+    hasActiveAdmin = await hasAnyActiveAdmin();
+  } catch {
+    hasActiveAdmin = false;
+  }
+  return buildAuthConfigStatus(hasActiveAdmin);
+}
+
+async function ensureSmtpReady(res: Response): Promise<boolean> {
+  const config = await getAuthConfigStatus();
+  if (!config.smtpConfigured) {
+    res.status(500).json({
+      error: `Отправка писем не настроена на сервере. Укажите переменные: ${config.missingSmtp.join(', ')}.`,
+      code: 'SMTP_NOT_CONFIGURED',
+    });
+    return false;
+  }
+  return true;
+}
 
 app.get('/api/auth/config', async (_req: Request, res: Response) => {
   try {
@@ -447,7 +557,7 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
         : undefined;
 
     if (!rawToken) {
-      res.json({ authenticated: false, user: null, config });
+      res.json({ authenticated: false, user: null, config, currentSessionId: null });
       return;
     }
 
@@ -458,6 +568,7 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
         authenticated: false,
         user: null,
         config,
+        currentSessionId: null,
         revokedReason: result?.revokedReason ?? null,
       });
       return;
@@ -467,6 +578,7 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
       authenticated: true,
       user: toUserProfile(result.user),
       config,
+      currentSessionId: result.sessionId,
     });
   } catch (error) {
     console.error('GET /api/auth/me error:', error);
@@ -474,125 +586,520 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
   }
 });
 
-app.get(['/api/auth/google/url', '/api/auth/url'], async (_req: Request, res: Response) => {
+app.post('/api/auth/register', requireCsrfOrigin, async (req: Request, res: Response) => {
+  if (!enforceIpRateLimit(req, res, 'register', 10)) return;
+
+  const parsed = registerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Проверьте заполнение полей регистрации.',
+    });
+    return;
+  }
+
   try {
-    const config = await getAuthConfigStatus();
-    if (!config.googleConfigured) {
-      res.status(500).json({
-        error: `Google OAuth не настроен на сервере. Отсутствуют переменные: ${config.missing.join(', ')}.`,
-        code: 'oauth_not_configured',
+    if (!(await ensureSmtpReady(res))) return;
+
+    const { email, existingUser } = await assertEmailWhitelistedForAuth(parsed.data.email);
+
+    if (existingUser && existingUser.passwordHash) {
+      res.status(409).json({
+        error: 'Этот email уже зарегистрирован. Перейдите во вкладку «Вход» или воспользуйтесь восстановлением пароля.',
+        code: 'ALREADY_REGISTERED',
       });
       return;
     }
 
-    const { url, stateCookieValue } = createGoogleAuthorizationUrl();
-    res.cookie(STATE_COOKIE_NAME, stateCookieValue, getStateCookieOptions(true));
-    res.json({ url });
+    const passwordHash = await hashPassword(parsed.data.password);
+    const challenge = await issueEmailVerificationCode({
+      email,
+      purpose: 'register',
+      payload: {
+        name: parsed.data.name?.trim() || null,
+        passwordHash,
+      },
+    });
+
+    const meta = getSessionMeta(req);
+    try {
+      await sendVerificationCodeEmail({
+        to: email,
+        purpose: 'register',
+        code: challenge.code,
+        ttlMinutes: Math.round(challenge.expiresInSeconds / 60),
+        deviceLabel: meta.deviceLabel,
+      });
+    } catch (mailErr) {
+      await invalidatePendingVerificationCode(email, 'register');
+      console.error('SMTP send error (register):', mailErr);
+      res.status(500).json({
+        error: 'Не удалось отправить письмо с кодом подтверждения. Проверьте настройки SMTP на сервере.',
+        code: 'MAIL_SEND_FAILED',
+      });
+      return;
+    }
+
+    res.json({
+      status: 'code_sent',
+      email,
+      purpose: 'register',
+      expiresInSeconds: challenge.expiresInSeconds,
+      resendAfterSeconds: challenge.resendAfterSeconds,
+      message: `Мы отправили 6-значный код подтверждения на ${email}.`,
+    });
   } catch (error) {
-    console.error('GET /api/auth/google/url error:', error);
-    res.status(500).json({ error: 'Не удалось сформировать ссылку для входа через Google.' });
+    if (error instanceof AuthDomainError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    console.error('POST /api/auth/register error:', error);
+    res.status(500).json({ error: 'Ошибка регистрации. Попробуйте ещё раз.' });
   }
 });
 
-app.get(['/auth/callback', '/auth/callback/'], async (req: Request, res: Response) => {
-  const oauthError = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
-  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
-  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
-  const stateNonceCookie =
-    typeof req.cookies?.[STATE_COOKIE_NAME] === 'string'
-      ? (req.cookies[STATE_COOKIE_NAME] as string)
-      : undefined;
+app.post('/api/auth/login', requireCsrfOrigin, async (req: Request, res: Response) => {
+  if (!enforceIpRateLimit(req, res, 'login', 15)) return;
 
-  res.clearCookie(STATE_COOKIE_NAME, getStateCookieOptions(false));
-
-  if (oauthError) {
-    const message =
-      oauthError === 'access_denied'
-        ? 'Вход через Google отменён пользователем.'
-        : 'Google вернул ошибку авторизации.';
-    res.status(400).type('html').send(renderOAuthCallbackHtml(false, oauthError, message));
-    return;
-  }
-
-  const consumed = consumeOAuthState(state, stateNonceCookie);
-  if (!code || !consumed) {
-    res
-      .status(400)
-      .type('html')
-      .send(
-        renderOAuthCallbackHtml(
-          false,
-          'invalid_state',
-          'Ошибка проверки безопасности (OAuth state). Попробуйте войти снова.',
-        ),
-      );
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Введите корректный email и пароль.',
+    });
     return;
   }
 
   try {
-    const identity = await exchangeAndVerifyGoogleCode(
-      code,
-      consumed.oidcNonce,
-      consumed.codeVerifier,
-    );
+    const emailLower = parsed.data.email.trim().toLowerCase();
+    const pwdRate = checkRateLimit(`pwd:${emailLower}`, 10, 15 * 60_000);
+    if (!pwdRate.allowed) {
+      res.status(429).json({
+        error: `Слишком много неудачных попыток входа. Попробуйте через ${pwdRate.retryAfterSeconds} сек.`,
+        code: 'LOGIN_LOCKED',
+      });
+      return;
+    }
 
-    const dbUser = await resolveOrCreateGoogleUser({
-      sub: identity.sub,
-      email: identity.email,
-      name: identity.name,
-      avatarUrl: identity.avatarUrl,
+    // Keep exact existing whitelist verification logic
+    const { email, existingUser } = await assertEmailWhitelistedForAuth(parsed.data.email);
+
+    if (!existingUser) {
+      res.status(404).json({
+        error: 'Аккаунт для этого email ещё не создан. Перейдите во вкладку «Регистрация», чтобы задать пароль.',
+        code: 'NEEDS_REGISTRATION',
+      });
+      return;
+    }
+
+    if (!existingUser.passwordHash) {
+      res.status(409).json({
+        error: 'Для этого аккаунта ещё не установлен пароль. Перейдите во вкладку «Регистрация / задать пароль» и подтвердите email.',
+        code: 'NEEDS_PASSWORD_SETUP',
+      });
+      return;
+    }
+
+    const passwordOk = await verifyPassword(parsed.data.password, existingUser.passwordHash);
+    if (!passwordOk) {
+      res.status(401).json({
+        error: 'Неверный email или пароль.',
+        code: 'INVALID_CREDENTIALS',
+      });
+      return;
+    }
+
+    resetRateLimit(`pwd:${emailLower}`);
+
+    if (!(await ensureSmtpReady(res))) return;
+
+    const challenge = await issueEmailVerificationCode({
+      email,
+      purpose: 'login',
     });
 
-    const session = await createUserSession(dbUser.id);
-    res.cookie(SESSION_COOKIE_NAME, session.rawToken, getSessionCookieOptions(true));
-    res.type('html').send(renderOAuthCallbackHtml(true));
+    const meta = getSessionMeta(req);
+    try {
+      await sendVerificationCodeEmail({
+        to: email,
+        purpose: 'login',
+        code: challenge.code,
+        ttlMinutes: Math.round(challenge.expiresInSeconds / 60),
+        deviceLabel: meta.deviceLabel,
+      });
+    } catch (mailErr) {
+      await invalidatePendingVerificationCode(email, 'login');
+      console.error('SMTP send error (login):', mailErr);
+      res.status(500).json({
+        error: 'Не удалось отправить письмо с кодом подтверждения. Проверьте настройки SMTP на сервере.',
+        code: 'MAIL_SEND_FAILED',
+      });
+      return;
+    }
+
+    res.json({
+      status: 'code_sent',
+      email,
+      purpose: 'login',
+      expiresInSeconds: challenge.expiresInSeconds,
+      resendAfterSeconds: challenge.resendAfterSeconds,
+      message: `Мы отправили 6-значный код подтверждения входа на ${email}.`,
+    });
   } catch (error) {
     if (error instanceof AuthDomainError) {
-      res
-        .status(error.status)
-        .type('html')
-        .send(renderOAuthCallbackHtml(false, error.code, error.message));
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    console.error('POST /api/auth/login error:', error);
+    res.status(500).json({ error: 'Ошибка входа. Попробуйте ещё раз.' });
+  }
+});
+
+app.post('/api/auth/verify-code', requireCsrfOrigin, async (req: Request, res: Response) => {
+  if (!enforceIpRateLimit(req, res, 'verify', 20)) return;
+
+  const parsed = verifyCodeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Введите корректный 6-значный код.',
+    });
+    return;
+  }
+
+  try {
+    const email = parsed.data.email.trim().toLowerCase();
+    const { payload } = await consumeEmailVerificationCode({
+      email,
+      purpose: parsed.data.purpose,
+      code: parsed.data.code,
+    });
+
+    let dbUser;
+    if (parsed.data.purpose === 'register') {
+      if (!payload?.passwordHash) {
+        res.status(400).json({
+          error: 'Данные регистрации не найдены. Начните регистрацию заново.',
+          code: 'REGISTRATION_EXPIRED',
+        });
+        return;
+      }
+      dbUser = await finalizeEmailRegistration({
+        email,
+        name: payload.name ?? null,
+        passwordHash: payload.passwordHash,
+      });
+    } else {
+      dbUser = await finalizeEmailLogin({ email });
+    }
+
+    const session = await createUserSession(dbUser.id, getSessionMeta(req));
+    res.cookie(SESSION_COOKIE_NAME, session.rawToken, getSessionCookieOptions(true));
+    res.json({
+      user: toUserProfile(dbUser),
+      currentSessionId: session.sessionId,
+    });
+  } catch (error) {
+    if (error instanceof AuthDomainError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    console.error('POST /api/auth/verify-code error:', error);
+    res.status(500).json({ error: 'Не удалось подтвердить код. Попробуйте ещё раз.' });
+  }
+});
+
+app.post('/api/auth/resend-code', requireCsrfOrigin, async (req: Request, res: Response) => {
+  if (!enforceIpRateLimit(req, res, 'resend', 10)) return;
+
+  const parsed = resendCodeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Укажите корректный email и тип подтверждения.' });
+    return;
+  }
+
+  try {
+    if (!(await ensureSmtpReady(res))) return;
+
+    const { email, existingUser } = await assertEmailWhitelistedForAuth(parsed.data.email);
+    const active = await getActiveVerificationChallenge({
+      email,
+      purpose: parsed.data.purpose,
+    });
+
+    if (parsed.data.purpose === 'register') {
+      if (!active?.payloadJson?.passwordHash) {
+        res.status(400).json({
+          error: 'Сессия регистрации истекла. Заполните форму регистрации снова.',
+          code: 'REGISTRATION_EXPIRED',
+        });
+        return;
+      }
+    } else if (!existingUser) {
+      res.status(404).json({
+        error: 'Пользователь с таким email не найден.',
+        code: 'USER_NOT_FOUND',
+      });
       return;
     }
 
-    const errCode = (error as Error & { code?: string })?.code;
-    if (errCode === 'email_unverified') {
-      res
-        .status(403)
-        .type('html')
-        .send(
-          renderOAuthCallbackHtml(
-            false,
-            'email_unverified',
-            'Ваш email-адрес не подтверждён в Google.',
-          ),
-        );
+    const challenge = await issueEmailVerificationCode({
+      email,
+      purpose: parsed.data.purpose,
+      payload: parsed.data.purpose === 'register' ? active?.payloadJson ?? null : null,
+    });
+
+    const meta = getSessionMeta(req);
+    try {
+      await sendVerificationCodeEmail({
+        to: email,
+        purpose: parsed.data.purpose,
+        code: challenge.code,
+        ttlMinutes: Math.round(challenge.expiresInSeconds / 60),
+        deviceLabel: meta.deviceLabel,
+      });
+    } catch (mailErr) {
+      await invalidatePendingVerificationCode(email, parsed.data.purpose);
+      console.error('SMTP resend error:', mailErr);
+      res.status(500).json({
+        error: 'Не удалось повторно отправить письмо. Проверьте настройки SMTP.',
+        code: 'MAIL_SEND_FAILED',
+      });
       return;
     }
 
-    console.error('Google OAuth callback error:', error);
-    const rawMsg = error instanceof Error ? error.message : '';
-    let userMsg = 'Не удалось проверить токен Google на сервере. Попробуйте ещё раз.';
-    if (/redirect_uri_mismatch/i.test(rawMsg)) {
-      userMsg = 'Несовпадение Redirect URI в Google Cloud Console. Добавьте точный адрес с /auth/callback.';
-    } else if (/invalid_client|unauthorized_client/i.test(rawMsg)) {
-      userMsg = 'Неверный GOOGLE_CLIENT_ID или GOOGLE_CLIENT_SECRET на сервере.';
-    } else if (/invalid_grant/i.test(rawMsg)) {
-      userMsg = 'Код авторизации Google устарел или уже использован. Попробуйте войти снова.';
-    } else if (/does not exist|database|relation|column|ECONNREFUSED|timeout/i.test(rawMsg)) {
-      userMsg = 'Ошибка сохранения пользователя в PostgreSQL. Проверьте состояние базы данных.';
+    res.json({
+      status: 'code_sent',
+      email,
+      purpose: parsed.data.purpose,
+      expiresInSeconds: challenge.expiresInSeconds,
+      resendAfterSeconds: challenge.resendAfterSeconds,
+      message: `Новый код подтверждения отправлен на ${email}.`,
+    });
+  } catch (error) {
+    if (error instanceof AuthDomainError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
     }
-    // Avoid 502/503/504 because reverse proxies intercept them with warmup/error pages.
-    res
-      .status(500)
-      .type('html')
-      .send(
-        renderOAuthCallbackHtml(
-          false,
-          'token_verification_failed',
-          userMsg,
-        ),
-      );
+    console.error('POST /api/auth/resend-code error:', error);
+    res.status(500).json({ error: 'Ошибка повторной отправки кода.' });
+  }
+});
+
+app.post('/api/auth/password-reset/request', requireCsrfOrigin, async (req: Request, res: Response) => {
+  if (!enforceIpRateLimit(req, res, 'reset_req', 10)) return;
+
+  const parsed = passwordResetRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Укажите корректный адрес электронной почты.',
+    });
+    return;
+  }
+
+  try {
+    if (!(await ensureSmtpReady(res))) return;
+
+    const { email, existingUser } = await assertEmailWhitelistedForAuth(parsed.data.email);
+    if (!existingUser) {
+      res.status(404).json({
+        error: 'Аккаунт для этого email ещё не создан. Используйте вкладку «Регистрация».',
+        code: 'NEEDS_REGISTRATION',
+      });
+      return;
+    }
+
+    const challenge = await issueEmailVerificationCode({
+      email,
+      purpose: 'reset_password',
+    });
+
+    const meta = getSessionMeta(req);
+    try {
+      await sendVerificationCodeEmail({
+        to: email,
+        purpose: 'reset_password',
+        code: challenge.code,
+        ttlMinutes: Math.round(challenge.expiresInSeconds / 60),
+        deviceLabel: meta.deviceLabel,
+      });
+    } catch (mailErr) {
+      await invalidatePendingVerificationCode(email, 'reset_password');
+      console.error('SMTP send error (password reset):', mailErr);
+      res.status(500).json({
+        error: 'Не удалось отправить письмо для сброса пароля. Проверьте настройки SMTP.',
+        code: 'MAIL_SEND_FAILED',
+      });
+      return;
+    }
+
+    res.json({
+      status: 'code_sent',
+      email,
+      purpose: 'reset_password',
+      expiresInSeconds: challenge.expiresInSeconds,
+      resendAfterSeconds: challenge.resendAfterSeconds,
+      message: `Мы отправили 6-значный код для сброса пароля на ${email}.`,
+    });
+  } catch (error) {
+    if (error instanceof AuthDomainError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    console.error('POST /api/auth/password-reset/request error:', error);
+    res.status(500).json({ error: 'Ошибка запроса на сброс пароля.' });
+  }
+});
+
+app.post('/api/auth/password-reset/confirm', requireCsrfOrigin, async (req: Request, res: Response) => {
+  if (!enforceIpRateLimit(req, res, 'reset_confirm', 15)) return;
+
+  const parsed = passwordResetConfirmSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Проверьте код и новый пароль.',
+    });
+    return;
+  }
+
+  try {
+    const { email, existingUser } = await assertEmailWhitelistedForAuth(parsed.data.email);
+    if (!existingUser) {
+      res.status(404).json({ error: 'Пользователь не найден.' });
+      return;
+    }
+
+    await consumeEmailVerificationCode({
+      email,
+      purpose: 'reset_password',
+      code: parsed.data.code,
+    });
+
+    const passwordHash = await hashPassword(parsed.data.newPassword);
+    const updatedUser = await updateUserPassword({
+      userId: existingUser.id,
+      passwordHash,
+      action: 'password_reset',
+      revokeAllSessions: true,
+    });
+
+    resetRateLimit(`pwd:${email}`);
+
+    const session = await createUserSession(updatedUser.id, getSessionMeta(req));
+    res.cookie(SESSION_COOKIE_NAME, session.rawToken, getSessionCookieOptions(true));
+    res.json({
+      user: toUserProfile(updatedUser),
+      currentSessionId: session.sessionId,
+    });
+  } catch (error) {
+    if (error instanceof AuthDomainError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    console.error('POST /api/auth/password-reset/confirm error:', error);
+    res.status(500).json({ error: 'Не удалось обновить пароль.' });
+  }
+});
+
+app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Проверьте поля смены пароля.',
+    });
+    return;
+  }
+
+  try {
+    const user = resolveUser(req);
+    const ok = await verifyPassword(parsed.data.currentPassword, user.passwordHash);
+    if (!ok) {
+      res.status(401).json({ error: 'Текущий пароль указан неверно.', code: 'INVALID_CREDENTIALS' });
+      return;
+    }
+
+    const newHash = await hashPassword(parsed.data.newPassword);
+    const updated = await updateUserPassword({
+      userId: user.id,
+      passwordHash: newHash,
+      action: 'password_changed',
+      keepSessionId: parsed.data.revokeOtherSessions ? req.authSessionId ?? null : null,
+    });
+
+    res.json({
+      ok: true,
+      user: toUserProfile(updated),
+    });
+  } catch (error) {
+    handleAdminError(res, error, 'Не удалось изменить пароль.');
+  }
+});
+
+app.get('/api/auth/sessions', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = resolveUser(req);
+    const sessions = await listUserSessions(user.id, req.authSessionId ?? null);
+    res.json({ sessions, currentSessionId: req.authSessionId ?? null });
+  } catch (error) {
+    console.error('GET /api/auth/sessions error:', error);
+    res.status(500).json({ error: 'Ошибка загрузки активных сессий.' });
+  }
+});
+
+app.delete('/api/auth/sessions/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  const sessionId = parsePositiveId(req.params.id);
+  if (!sessionId) {
+    res.status(400).json({ error: 'Некорректный ID сессии.' });
+    return;
+  }
+
+  try {
+    const user = resolveUser(req);
+    const revoked = await revokeUserSessionById({
+      targetUserId: user.id,
+      sessionId,
+      actor: user,
+    });
+    if (!revoked) {
+      res.status(404).json({ error: 'Сессия не найдена.' });
+      return;
+    }
+
+    const loggedOutCurrent = req.authSessionId === sessionId;
+    if (loggedOutCurrent) {
+      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+    }
+    res.json({ ok: true, revokedId: sessionId, loggedOutCurrent });
+  } catch (error) {
+    console.error('DELETE /api/auth/sessions/:id error:', error);
+    res.status(500).json({ error: 'Ошибка завершения сессии.' });
+  }
+});
+
+app.post('/api/auth/sessions/revoke-others', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = resolveUser(req);
+    if (!req.authSessionId) {
+      res.status(400).json({ error: 'Текущая сессия не определена.' });
+      return;
+    }
+    const revokedCount = await revokeOtherUserSessions({
+      userId: user.id,
+      currentSessionId: req.authSessionId,
+    });
+    res.json({ ok: true, revokedCount });
+  } catch (error) {
+    console.error('POST /api/auth/sessions/revoke-others error:', error);
+    res.status(500).json({ error: 'Ошибка завершения остальных сессий.' });
+  }
+});
+
+app.post('/api/auth/sessions/revoke-all', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = resolveUser(req);
+    const revokedCount = await revokeAllUserSessions(user.id, user);
+    res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+    res.json({ ok: true, revokedCount, loggedOutCurrent: true });
+  } catch (error) {
+    console.error('POST /api/auth/sessions/revoke-all error:', error);
+    res.status(500).json({ error: 'Ошибка завершения всех сессий.' });
   }
 });
 
@@ -660,7 +1167,7 @@ app.get('/api/admin/allowed-emails', requireAuth, requireAdmin, async (_req: Aut
 app.post('/api/admin/allowed-emails', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
   const parsed = createAllowedEmailSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Укажите корректный Gmail-адрес и роль (admin или user).' });
+    res.status(400).json({ error: 'Укажите корректный email и роль (admin или user).' });
     return;
   }
   try {
@@ -821,6 +1328,73 @@ app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req: AuthRe
     res.json(result);
   } catch (error) {
     handleAdminError(res, error, 'Ошибка удаления пользователя.');
+  }
+});
+
+app.get('/api/admin/users/:id/sessions', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+  const userId = parsePositiveId(req.params.id);
+  if (!userId) {
+    res.status(400).json({ error: 'Некорректный ID пользователя.' });
+    return;
+  }
+  try {
+    const target = await findUserById(userId);
+    if (!target) {
+      res.status(404).json({ error: 'Пользователь не найден.' });
+      return;
+    }
+    const currentSid = req.authUser?.id === userId ? req.authSessionId ?? null : null;
+    const sessions = await listUserSessions(userId, currentSid);
+    res.json({ sessions });
+  } catch (error) {
+    handleAdminError(res, error, 'Ошибка загрузки сессий пользователя.');
+  }
+});
+
+app.delete('/api/admin/users/:id/sessions/:sessionId', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+  const userId = parsePositiveId(req.params.id);
+  const sessionId = parsePositiveId(req.params.sessionId);
+  if (!userId || !sessionId) {
+    res.status(400).json({ error: 'Некорректный ID пользователя или сессии.' });
+    return;
+  }
+  try {
+    const actor = resolveUser(req);
+    const revoked = await revokeUserSessionById({
+      targetUserId: userId,
+      sessionId,
+      actor,
+    });
+    if (!revoked) {
+      res.status(404).json({ error: 'Сессия не найдена.' });
+      return;
+    }
+    const loggedOutCurrent = actor.id === userId && req.authSessionId === sessionId;
+    if (loggedOutCurrent) {
+      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+    }
+    res.json({ ok: true, revokedId: sessionId, loggedOutCurrent });
+  } catch (error) {
+    handleAdminError(res, error, 'Ошибка завершения сессии пользователя.');
+  }
+});
+
+app.post('/api/admin/users/:id/sessions/revoke-all', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+  const userId = parsePositiveId(req.params.id);
+  if (!userId) {
+    res.status(400).json({ error: 'Некорректный ID пользователя.' });
+    return;
+  }
+  try {
+    const actor = resolveUser(req);
+    const revokedCount = await revokeAllUserSessions(userId, actor);
+    const loggedOutCurrent = actor.id === userId;
+    if (loggedOutCurrent) {
+      res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(false));
+    }
+    res.json({ ok: true, revokedCount, loggedOutCurrent });
+  } catch (error) {
+    handleAdminError(res, error, 'Ошибка завершения всех сессий пользователя.');
   }
 });
 

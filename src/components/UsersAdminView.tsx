@@ -6,6 +6,7 @@ import {
   Clock,
   History,
   MailPlus,
+  MonitorSmartphone,
   Pencil,
   RefreshCw,
   Search,
@@ -24,6 +25,7 @@ import {
   type AuditLogRecord,
   type UserProfile,
   type UserRole,
+  type UserSessionRecord,
 } from '../shared/types';
 
 interface UsersAdminViewProps {
@@ -109,6 +111,12 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
   const [editNameValue, setEditNameValue] = useState('');
   const [editCommentValue, setEditCommentValue] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+
+  // Admin User Sessions Modal
+  const [sessionsModalUser, setSessionsModalUser] = useState<AdminUserRecord | null>(null);
+  const [userSessions, setUserSessions] = useState<UserSessionRecord[]>([]);
+  const [userSessionsLoading, setUserSessionsLoading] = useState(false);
+  const [revokingSessionId, setRevokingSessionId] = useState<number | 'all' | null>(null);
 
   const handleError = useCallback(
     (err: unknown, fallback: string) => {
@@ -222,7 +230,7 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
     setConfirmState({
       title: nextActive ? 'Разблокировать пользователя?' : 'Заблокировать пользователя?',
       description: nextActive
-        ? `Пользователь ${target.email} снова сможет входить в приложение через Google и работать со своими данными.`
+        ? `Пользователь ${target.email} снова сможет входить в приложение по email и паролю и работать со своими данными.`
         : `Доступ для ${target.email} будет немедленно отозван, а все активные сессии завершены. Его заметки и задачи сохранятся.`,
       confirmLabel: nextActive ? 'Разблокировать' : 'Заблокировать',
       danger: !nextActive,
@@ -312,7 +320,7 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
   const handleDeleteAllowedEmail = (entry: AllowedEmailRecord) => {
     setConfirmState({
       title: 'Удалить email из белого списка?',
-      description: `Адрес ${entry.email} потеряет право на вход через Google${
+      description: `Адрес ${entry.email} потеряет право на вход в приложение${
         entry.isRegistered ? ', а его активные сессии будут завершены' : ''
       }.`,
       confirmLabel: 'Удалить из списка',
@@ -332,6 +340,57 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
     });
   };
 
+  const openUserSessionsModal = async (target: AdminUserRecord) => {
+    setSessionsModalUser(target);
+    setUserSessions([]);
+    setUserSessionsLoading(true);
+    try {
+      const res = await api.adminGetUserSessions(target.id);
+      setUserSessions(res.sessions);
+    } catch (err) {
+      handleError(err, 'Не удалось загрузить сессии пользователя.');
+    } finally {
+      setUserSessionsLoading(false);
+    }
+  };
+
+  const handleAdminRevokeSession = async (target: AdminUserRecord, session: UserSessionRecord) => {
+    setRevokingSessionId(session.id);
+    try {
+      const res = await api.adminRevokeUserSession(target.id, session.id);
+      if (res.loggedOutCurrent) {
+        onAccessLost('SESSION_EXPIRED');
+        return;
+      }
+      onToast(`Сессия «${session.deviceLabel}» завершена.`, 'success');
+      const refreshed = await api.adminGetUserSessions(target.id);
+      setUserSessions(refreshed.sessions);
+      await loadData();
+    } catch (err) {
+      handleError(err, 'Не удалось завершить сессию.');
+    } finally {
+      setRevokingSessionId(null);
+    }
+  };
+
+  const handleAdminRevokeAllSessions = async (target: AdminUserRecord) => {
+    setRevokingSessionId('all');
+    try {
+      const res = await api.adminRevokeAllUserSessions(target.id);
+      if (res.loggedOutCurrent) {
+        onAccessLost('SESSION_EXPIRED');
+        return;
+      }
+      onToast(`Все сессии пользователя ${target.email} завершены (${res.revokedCount}).`, 'success');
+      setUserSessions([]);
+      await loadData();
+    } catch (err) {
+      handleError(err, 'Не удалось завершить все сессии.');
+    } finally {
+      setRevokingSessionId(null);
+    }
+  };
+
   const stats = adminData?.stats;
 
   return (
@@ -343,7 +402,7 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
             Пользователи
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Управление доступом сотрудников, ролями и белым списком Gmail.
+            Управление доступом сотрудников, ролями, сессиями и белым списком email.
           </p>
         </div>
         <button
@@ -421,8 +480,8 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
               required
               value={newEmail}
               onChange={(e) => setNewEmail(e.target.value)}
-              placeholder="employee@gmail.com"
-              aria-label="Gmail сотрудника"
+              placeholder="employee@company.com"
+              aria-label="Email сотрудника"
               className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 min-h-[42px]"
             />
             <select
@@ -453,7 +512,7 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
           />
         </form>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-2.5">
-          Сотрудник получит доступ только после успешной авторизации через Google с указанным email. Комментарий отображается только в списке пользователей.
+          Сотрудник получит доступ только после регистрации с указанным email, установки пароля и подтверждения кодом из письма. Комментарий отображается только в списке пользователей.
         </p>
       </section>
 
@@ -544,6 +603,7 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
                   <th className="py-3 px-4">Комментарий</th>
                   <th className="py-3 px-4">Роль</th>
                   <th className="py-3 px-4">Статус</th>
+                  <th className="py-3 px-4 whitespace-nowrap">Сессии</th>
                   <th className="py-3 px-4 whitespace-nowrap">Дата регистрации</th>
                   <th className="py-3 px-4 whitespace-nowrap">Последний вход</th>
                   <th className="py-3 px-4 text-right">Действия</th>
@@ -552,13 +612,13 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                 {loading && !adminData ? (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-400">
+                    <td colSpan={9} className="py-10 text-center text-slate-400">
                       Загрузка пользователей…
                     </td>
                   </tr>
                 ) : !adminData || adminData.users.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                    <td colSpan={9} className="py-10 text-center text-slate-500 dark:text-slate-400">
                       Пользователи по выбранным фильтрам не найдены.
                     </td>
                   </tr>
@@ -635,6 +695,17 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
                               Вне белого списка
                             </p>
                           )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => void openUserSessionsModal(u)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono tabular-nums border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            title="Управление активными сессиями"
+                          >
+                            <MonitorSmartphone className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                            <span>{u.activeSessionsCount}</span>
+                          </button>
                         </td>
                         <td className="py-3 px-4 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
                           {formatDateTime(u.createdAt)}
@@ -715,7 +786,7 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/50">
-                  <th className="py-3 px-4">Gmail-адрес</th>
+                  <th className="py-3 px-4">Email-адрес</th>
                   <th className="py-3 px-4">Комментарий</th>
                   <th className="py-3 px-4">Назначенная роль</th>
                   <th className="py-3 px-4">Состояние</th>
@@ -968,6 +1039,96 @@ export function UsersAdminView({ currentUser, onToast, onAccessLost }: UsersAdmi
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* User Active Sessions Modal */}
+      {sessionsModalUser && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sessions-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-[2px]"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-lg w-full p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="sessions-modal-title" className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  Сессии пользователя
+                </h3>
+                <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                  {sessionsModalUser.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSessionsModalUser(null)}
+                aria-label="Закрыть"
+                className="p-1.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg max-h-72 overflow-y-auto">
+              {userSessionsLoading ? (
+                <div className="p-6 text-center text-sm text-slate-400">Загрузка сессий…</div>
+              ) : userSessions.length === 0 ? (
+                <div className="p-6 text-center text-sm text-slate-500 dark:text-slate-400">
+                  У пользователя нет активных сессий.
+                </div>
+              ) : (
+                userSessions.map((s) => (
+                  <div key={s.id} className="p-3.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {s.deviceLabel}
+                        {s.isCurrent && (
+                          <span className="ml-2 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                            (текущая)
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                        {s.ipAddress ? `IP: ${s.ipAddress} · ` : ''}
+                        Активность: {formatDateTime(s.lastUsedAt)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleAdminRevokeSession(sessionsModalUser, s)}
+                      disabled={revokingSessionId === s.id}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900/70 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {revokingSessionId === s.id ? '…' : 'Завершить'}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              {userSessions.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleAdminRevokeAllSessions(sessionsModalUser)}
+                  disabled={revokingSessionId === 'all'}
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium text-white bg-red-600 hover:bg-red-700 cursor-pointer disabled:opacity-50"
+                >
+                  {revokingSessionId === 'all' ? 'Завершение…' : 'Завершить все сессии'}
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                onClick={() => setSessionsModalUser(null)}
+                className="px-4 py-2 rounded-lg text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

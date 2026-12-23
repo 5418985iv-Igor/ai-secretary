@@ -70,6 +70,61 @@ async function isSchemaAlreadyMigrated(): Promise<boolean> {
   }
 }
 
+async function isEmailAuthMigrated(): Promise<boolean> {
+  const client = await pool.connect();
+  try {
+    const tblRes = await client.query<{ cnt: string }>(`
+      SELECT count(*)::text AS cnt
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+        AND table_name = 'email_verification_codes'
+    `);
+    if (Number(tblRes.rows[0]?.cnt ?? 0) < 1) return false;
+
+    const userColsRes = await client.query<{ cnt: string }>(`
+      SELECT count(*)::text AS cnt
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'users'
+        AND column_name IN ('password_hash', 'email_verified_at')
+    `);
+    if (Number(userColsRes.rows[0]?.cnt ?? 0) < 2) return false;
+
+    const sessColsRes = await client.query<{ cnt: string }>(`
+      SELECT count(*)::text AS cnt
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'user_sessions'
+        AND column_name IN ('user_agent', 'ip_address', 'device_label')
+    `);
+    return Number(sessColsRes.rows[0]?.cnt ?? 0) === 3;
+  } finally {
+    client.release();
+  }
+}
+
+async function applySqlMigration(filename: string): Promise<void> {
+  const migrationPath = findMigrationFile(filename);
+  if (!migrationPath) {
+    throw new Error(`Migration file ${filename} not found.`);
+  }
+
+  const migrationSql = fs.readFileSync(migrationPath, 'utf8');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(migrationSql);
+    await client.query('COMMIT');
+    console.log(`[DB] Migration ${filename} applied successfully.`);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error(`[DB] Failed to apply migration ${filename}:`, err);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * Applies idempotent SQL migrations safely before handling requests.
  */
@@ -82,27 +137,14 @@ export async function runDatabaseMigrations(): Promise<void> {
   // Skip DDL when schema is already applied (e.g. Cloud SQL where runtime user has DML-only rights)
   if (await isSchemaAlreadyMigrated()) {
     console.log('[DB] Auth/RBAC schema already present.');
-    return;
+  } else {
+    await applySqlMigration('001_auth_rbac.sql');
   }
 
-  const migrationPath = findMigrationFile('001_auth_rbac.sql');
-  if (!migrationPath) {
-    throw new Error('Migration file 001_auth_rbac.sql not found.');
-  }
-
-  const migrationSql = fs.readFileSync(migrationPath, 'utf8');
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query(migrationSql);
-    await client.query('COMMIT');
-    console.log('[DB] Migration 001_auth_rbac.sql applied successfully.');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('[DB] Failed to apply migration 001_auth_rbac.sql:', err);
-    throw err;
-  } finally {
-    client.release();
+  if (await isEmailAuthMigrated()) {
+    console.log('[DB] Email auth & sessions schema already present.');
+  } else {
+    await applySqlMigration('002_email_auth_sessions.sql');
   }
 }
 
@@ -119,7 +161,7 @@ export async function syncInitialAdminFromEnv(): Promise<void> {
   const initialEmail = getInitialAdminEmail();
   if (!initialEmail) {
     console.error(
-      '[Auth Config Error] INITIAL_ADMIN_EMAIL is not configured. No administrator will be assigned automatically. Set INITIAL_ADMIN_EMAIL=owner@gmail.com in server environment variables.',
+      '[Auth Config Error] INITIAL_ADMIN_EMAIL is not configured. No administrator will be assigned automatically. Set INITIAL_ADMIN_EMAIL=owner@example.com in server environment variables.',
     );
     return;
   }

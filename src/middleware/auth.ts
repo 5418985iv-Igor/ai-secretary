@@ -5,12 +5,13 @@ import {
   SESSION_COOKIE_NAME,
   getSessionCookieOptions,
   isAllowedRequestOrigin,
-} from '../server/oauth.ts';
+} from '../server/emailAuth.ts';
 
 export type DbUser = typeof users.$inferSelect;
 
 export interface AuthRequest extends Request {
   authUser?: DbUser;
+  authSessionId?: number;
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -64,7 +65,7 @@ export const requireAuth = async (
       : undefined;
 
   if (!rawToken) {
-    res.status(401).json({ error: 'Требуется авторизация через Google.', code: 'UNAUTHENTICATED' });
+    res.status(401).json({ error: 'Требуется авторизация по email и паролю.', code: 'UNAUTHENTICATED' });
     return;
   }
 
@@ -98,6 +99,7 @@ export const requireAuth = async (
     }
 
     req.authUser = result.user;
+    req.authSessionId = result.sessionId;
     next();
   } catch (error) {
     console.error('Error in requireAuth middleware:', error);

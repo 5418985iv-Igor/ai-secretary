@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, gt, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, ne, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   adminAuditLogs,
   allowedEmails,
   categories,
+  emailVerificationCodes,
   userSessions,
   users,
+  type PendingAuthPayload,
 } from './schema.ts';
 import {
   DEFAULT_CATEGORIES,
@@ -16,10 +18,21 @@ import {
   type AuditLogRecord,
   type UserProfile,
   type UserRole,
+  type UserSessionRecord,
+  type VerificationPurpose,
 } from '../shared/types.ts';
 import { getInitialAdminEmail, isInitialAdminEmail, normalizeEmail } from './migrate.ts';
+import {
+  CODE_MAX_ATTEMPTS,
+  CODE_RESEND_COOLDOWN_MS,
+  CODE_TTL_MS,
+  SESSION_TTL_MS,
+  generateNumericCode,
+  hashVerificationCode,
+  verifyCodeHash,
+} from '../server/emailAuth.ts';
 
-export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export { SESSION_TTL_MS };
 
 export class AuthDomainError extends Error {
   code: string;
@@ -48,6 +61,8 @@ export function toUserProfile(row: typeof users.$inferSelect): UserProfile {
     photoUrl: avatar,
     role: row.role === 'admin' ? 'admin' : 'user',
     isActive: row.isActive,
+    emailVerified: Boolean(row.emailVerifiedAt),
+    hasPassword: Boolean(row.passwordHash),
     createdAt: row.createdAt.toISOString(),
     lastLoginAt: row.lastLoginAt ? row.lastLoginAt.toISOString() : null,
     settings: row.settingsJson,
@@ -90,105 +105,333 @@ export async function hasAnyActiveAdmin(): Promise<boolean> {
 }
 
 /**
- * Verifies Google OAuth identity against users + allowed_emails + INITIAL_ADMIN_EMAIL.
- * Enforces:
- * - Strict normalized email matching
- * - Google Subject ID (sub) uniqueness and mismatch protection
- * - Whitelist requirement (never auto-creates arbitrary Gmail accounts)
- * - Blocked users cannot sign in
+ * Existing whitelist verification logic preserved strictly:
+ * - Normalized lowercase trimmed email matching against allowed_emails (isActive = true) OR INITIAL_ADMIN_EMAIL.
+ * - Blocked users cannot sign in.
+ * - Removed/deactivated whitelist entries cannot sign in.
  */
-export async function resolveOrCreateGoogleUser(identity: {
-  sub: string;
+async function checkEmailWhitelistTx(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0] | typeof db,
+  rawEmail: string,
+): Promise<{
   email: string;
-  name: string | null;
-  avatarUrl: string | null;
-}) {
-  const sub = identity.sub.trim();
-  const email = normalizeEmail(identity.email);
-  if (!sub || !email) {
-    throw new AuthDomainError('invalid_identity', 'Google не вернул обязательные данные аккаунта.', 400);
+  existingUser: typeof users.$inferSelect | null;
+  allowedRow: typeof allowedEmails.$inferSelect | null;
+  initialAdminMatch: boolean;
+}> {
+  const email = normalizeEmail(rawEmail);
+  if (!email) {
+    throw new AuthDomainError('invalid_email', 'Укажите корректный адрес электронной почты.', 400);
   }
 
-  const cleanName = identity.name?.trim() || null;
-  const cleanAvatar =
-    identity.avatarUrl && /^https?:\/\//i.test(identity.avatarUrl) ? identity.avatarUrl : null;
   const initialAdminMatch = isInitialAdminEmail(email);
 
-  const user = await db.transaction(async (tx) => {
-    const [bySub] = await tx
-      .select()
-      .from(users)
-      .where(eq(users.googleSub, sub))
-      .limit(1);
+  const [existingUser] = await tx
+    .select()
+    .from(users)
+    .where(sql`lower(btrim(${users.email})) = ${email}`)
+    .limit(1);
 
-    const [byEmail] = await tx
-      .select()
-      .from(users)
-      .where(sql`lower(btrim(${users.email})) = ${email}`)
-      .limit(1);
+  const [allowedRow] = await tx
+    .select()
+    .from(allowedEmails)
+    .where(sql`lower(btrim(${allowedEmails.email})) = ${email}`)
+    .limit(1);
 
-    // Protect against one email being registered under two different Google Subject IDs
-    if (byEmail && byEmail.googleSub && byEmail.googleSub !== sub) {
-      throw new AuthDomainError(
-        'sub_mismatch',
-        'Этот email уже привязан к другому аккаунту Google. Обратитесь к администратору.',
-        403,
-      );
-    }
+  const isWhitelistedActive = Boolean(allowedRow && allowedRow.isActive);
 
-    // Also protect against the same Google sub attempting to collide with another user's email
-    if (bySub && byEmail && bySub.id !== byEmail.id) {
-      throw new AuthDomainError(
-        'account_conflict',
-        'Конфликт учётных записей Google. Обратитесь к администратору.',
-        409,
-      );
-    }
+  if (existingUser && !existingUser.isActive) {
+    throw new AuthDomainError(
+      'user_blocked',
+      'Ваш аккаунт заблокирован администратором.',
+      403,
+    );
+  }
 
-    const existingUser = bySub ?? byEmail ?? null;
-
-    // Look up whitelist record for the normalized email
-    const [allowedRow] = await tx
-      .select()
-      .from(allowedEmails)
-      .where(sql`lower(btrim(${allowedEmails.email})) = ${email}`)
-      .limit(1);
-
-    const isWhitelistedActive = Boolean(allowedRow && allowedRow.isActive);
-
-    // Check blocked status first for existing users
-    if (existingUser && !existingUser.isActive) {
-      throw new AuthDomainError(
-        'user_blocked',
-        'Ваш аккаунт заблокирован администратором.',
-        403,
-      );
-    }
-
-    // Require either active whitelist entry OR matching INITIAL_ADMIN_EMAIL
-    if (!isWhitelistedActive && !initialAdminMatch) {
-      if (existingUser && allowedRow && !allowedRow.isActive) {
-        throw new AuthDomainError(
-          'not_allowed',
-          'Доступ к приложению приостановлен администратором.',
-          403,
-        );
-      }
-      if (existingUser && !allowedRow) {
-        throw new AuthDomainError(
-          'not_allowed',
-          'Ваш email удалён из списка разрешённых. Обратитесь к администратору.',
-          403,
-        );
-      }
+  if (!isWhitelistedActive && !initialAdminMatch) {
+    if (existingUser && allowedRow && !allowedRow.isActive) {
       throw new AuthDomainError(
         'not_allowed',
-        'Доступ запрещён. Ваш Gmail-адрес отсутствует в белом списке. Обратитесь к администратору.',
+        'Доступ к приложению приостановлен администратором.',
         403,
       );
     }
+    if (existingUser && !allowedRow) {
+      throw new AuthDomainError(
+        'not_allowed',
+        'Ваш email удалён из списка разрешённых. Обратитесь к администратору.',
+        403,
+      );
+    }
+    throw new AuthDomainError(
+      'not_allowed',
+      'Доступ запрещён. Ваш email отсутствует в белом списке. Обратитесь к администратору.',
+      403,
+    );
+  }
 
-    // Ensure INITIAL_ADMIN_EMAIL always has an active admin entry in allowed_emails
+  return {
+    email,
+    existingUser: existingUser ?? null,
+    allowedRow: allowedRow ?? null,
+    initialAdminMatch,
+  };
+}
+
+export async function assertEmailWhitelistedForAuth(rawEmail: string) {
+  return checkEmailWhitelistTx(db, rawEmail);
+}
+
+export async function findUserByEmail(rawEmail: string): Promise<typeof users.$inferSelect | null> {
+  const email = normalizeEmail(rawEmail);
+  if (!email) return null;
+  const [row] = await db
+    .select()
+    .from(users)
+    .where(sql`lower(btrim(${users.email})) = ${email}`)
+    .limit(1);
+  return row ?? null;
+}
+
+export async function findUserById(userId: number): Promise<typeof users.$inferSelect | null> {
+  const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  return row ?? null;
+}
+
+/**
+ * Generates and stores a single-use 6-digit numeric verification code (SHA-256 hashed only).
+ * Enforces resend cooldown and cleans up expired codes.
+ */
+export async function issueEmailVerificationCode(params: {
+  email: string;
+  purpose: VerificationPurpose;
+  payload?: PendingAuthPayload | null;
+  bypassCooldown?: boolean;
+}): Promise<{ code: string; expiresAt: Date; expiresInSeconds: number; resendAfterSeconds: number }> {
+  const email = normalizeEmail(params.email);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + CODE_TTL_MS);
+  const code = generateNumericCode();
+  const codeHash = hashVerificationCode(email, params.purpose, code);
+
+  await db.transaction(async (tx) => {
+    // Cleanup expired codes
+    await tx
+      .delete(emailVerificationCodes)
+      .where(sql`${emailVerificationCodes.expiresAt} <= NOW()`);
+
+    if (!params.bypassCooldown) {
+      const [latest] = await tx
+        .select({ createdAt: emailVerificationCodes.createdAt })
+        .from(emailVerificationCodes)
+        .where(
+          and(
+            sql`lower(btrim(${emailVerificationCodes.email})) = ${email}`,
+            eq(emailVerificationCodes.purpose, params.purpose),
+            isNull(emailVerificationCodes.consumedAt),
+          ),
+        )
+        .orderBy(desc(emailVerificationCodes.createdAt))
+        .limit(1);
+
+      if (latest) {
+        const elapsed = now.getTime() - latest.createdAt.getTime();
+        if (elapsed < CODE_RESEND_COOLDOWN_MS) {
+          const waitSec = Math.ceil((CODE_RESEND_COOLDOWN_MS - elapsed) / 1000);
+          throw new AuthDomainError(
+            'CODE_COOLDOWN',
+            `Повторно отправить код можно через ${waitSec} сек.`,
+            429,
+          );
+        }
+      }
+    }
+
+    // Invalidate any previous unconsumed codes for this email + purpose
+    await tx
+      .update(emailVerificationCodes)
+      .set({ consumedAt: now })
+      .where(
+        and(
+          sql`lower(btrim(${emailVerificationCodes.email})) = ${email}`,
+          eq(emailVerificationCodes.purpose, params.purpose),
+          isNull(emailVerificationCodes.consumedAt),
+        ),
+      );
+
+    await tx.insert(emailVerificationCodes).values({
+      email,
+      purpose: params.purpose,
+      codeHash,
+      payloadJson: params.payload ?? null,
+      attempts: 0,
+      expiresAt,
+      createdAt: now,
+    });
+  });
+
+  return {
+    code,
+    expiresAt,
+    expiresInSeconds: Math.floor(CODE_TTL_MS / 1000),
+    resendAfterSeconds: Math.floor(CODE_RESEND_COOLDOWN_MS / 1000),
+  };
+}
+
+/**
+ * Returns the latest active (unexpired, unconsumed) verification code metadata for resending.
+ */
+export async function getActiveVerificationChallenge(params: {
+  email: string;
+  purpose: VerificationPurpose;
+}): Promise<typeof emailVerificationCodes.$inferSelect | null> {
+  const email = normalizeEmail(params.email);
+  const now = new Date();
+  const [row] = await db
+    .select()
+    .from(emailVerificationCodes)
+    .where(
+      and(
+        sql`lower(btrim(${emailVerificationCodes.email})) = ${email}`,
+        eq(emailVerificationCodes.purpose, params.purpose),
+        isNull(emailVerificationCodes.consumedAt),
+        gt(emailVerificationCodes.expiresAt, now),
+      ),
+    )
+    .orderBy(desc(emailVerificationCodes.createdAt))
+    .limit(1);
+
+  return row ?? null;
+}
+
+/**
+ * Verifies and atomically consumes a 6-digit numeric email verification code.
+ * Enforces max attempts (brute-force protection) and timing-safe hash equality.
+ */
+export async function consumeEmailVerificationCode(params: {
+  email: string;
+  purpose: VerificationPurpose;
+  code: string;
+}): Promise<{ payload: PendingAuthPayload | null }> {
+  const email = normalizeEmail(params.email);
+  const cleanCode = params.code.trim();
+  if (!/^\d{6}$/.test(cleanCode)) {
+    throw new AuthDomainError('INVALID_CODE_FORMAT', 'Введите 6-значный числовой код из письма.', 400);
+  }
+
+  const now = new Date();
+
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select()
+      .from(emailVerificationCodes)
+      .where(
+        and(
+          sql`lower(btrim(${emailVerificationCodes.email})) = ${email}`,
+          eq(emailVerificationCodes.purpose, params.purpose),
+          isNull(emailVerificationCodes.consumedAt),
+        ),
+      )
+      .orderBy(desc(emailVerificationCodes.createdAt))
+      .limit(1);
+
+    if (!row) {
+      throw new AuthDomainError(
+        'CODE_NOT_FOUND',
+        'Код подтверждения не найден или уже использован. Запросите новый код.',
+        400,
+      );
+    }
+
+    if (row.expiresAt.getTime() <= now.getTime()) {
+      await tx
+        .update(emailVerificationCodes)
+        .set({ consumedAt: now })
+        .where(eq(emailVerificationCodes.id, row.id));
+      throw new AuthDomainError(
+        'CODE_EXPIRED',
+        'Срок действия кода истёк. Запросите новый код.',
+        400,
+      );
+    }
+
+    if (row.attempts >= CODE_MAX_ATTEMPTS) {
+      await tx
+        .update(emailVerificationCodes)
+        .set({ consumedAt: now })
+        .where(eq(emailVerificationCodes.id, row.id));
+      throw new AuthDomainError(
+        'CODE_TOO_MANY_ATTEMPTS',
+        'Превышено число попыток ввода кода. Запросите новый код.',
+        429,
+      );
+    }
+
+    const matches = verifyCodeHash(email, params.purpose, cleanCode, row.codeHash);
+    if (!matches) {
+      const nextAttempts = row.attempts + 1;
+      const exhausted = nextAttempts >= CODE_MAX_ATTEMPTS;
+      await tx
+        .update(emailVerificationCodes)
+        .set({
+          attempts: nextAttempts,
+          ...(exhausted ? { consumedAt: now } : {}),
+        })
+        .where(eq(emailVerificationCodes.id, row.id));
+
+      throw new AuthDomainError(
+        exhausted ? 'CODE_TOO_MANY_ATTEMPTS' : 'INVALID_CODE',
+        exhausted
+          ? 'Превышено число попыток ввода кода. Запросите новый код.'
+          : `Неверный код подтверждения. Осталось попыток: ${CODE_MAX_ATTEMPTS - nextAttempts}.`,
+        exhausted ? 429 : 400,
+      );
+    }
+
+    await tx
+      .update(emailVerificationCodes)
+      .set({ consumedAt: now })
+      .where(eq(emailVerificationCodes.id, row.id));
+
+    return { payload: row.payloadJson ?? null };
+  });
+}
+
+/**
+ * Deletes an unconsumed verification code if email delivery failed so user can retry immediately.
+ */
+export async function invalidatePendingVerificationCode(
+  email: string,
+  purpose: VerificationPurpose,
+): Promise<void> {
+  const norm = normalizeEmail(email);
+  await db
+    .update(emailVerificationCodes)
+    .set({ consumedAt: new Date() })
+    .where(
+      and(
+        sql`lower(btrim(${emailVerificationCodes.email})) = ${norm}`,
+        eq(emailVerificationCodes.purpose, purpose),
+        isNull(emailVerificationCodes.consumedAt),
+      ),
+    );
+}
+
+/**
+ * Finalizes registration (or first-time password setup for migrated users) after email code verification.
+ * Strictly re-checks the whitelist inside the transaction.
+ */
+export async function finalizeEmailRegistration(params: {
+  email: string;
+  name?: string | null;
+  passwordHash: string;
+}) {
+  return db.transaction(async (tx) => {
+    const { email, existingUser, allowedRow, initialAdminMatch } = await checkEmailWhitelistTx(
+      tx,
+      params.email,
+    );
+
     if (initialAdminMatch) {
       if (!allowedRow) {
         await tx.insert(allowedEmails).values({
@@ -204,12 +447,19 @@ export async function resolveOrCreateGoogleUser(identity: {
       }
     }
 
+    const cleanName = params.name?.trim() || null;
     const now = new Date();
     let resultUser: typeof users.$inferSelect;
 
     if (existingUser) {
-      // If INITIAL_ADMIN_EMAIL matches an existing user, ensure role='admin'.
-      // Never auto-demote existing admins if INITIAL_ADMIN_EMAIL changed.
+      if (existingUser.passwordHash) {
+        throw new AuthDomainError(
+          'ALREADY_REGISTERED',
+          'Этот email уже зарегистрирован. Выполните вход или воспользуйтесь сбросом пароля.',
+          409,
+        );
+      }
+
       const nextRole: UserRole = initialAdminMatch
         ? 'admin'
         : existingUser.role === 'admin'
@@ -219,12 +469,11 @@ export async function resolveOrCreateGoogleUser(identity: {
       const [updated] = await tx
         .update(users)
         .set({
-          googleSub: sub,
           email,
+          passwordHash: params.passwordHash,
+          emailVerifiedAt: now,
           name: cleanName ?? existingUser.name ?? existingUser.displayName,
           displayName: cleanName ?? existingUser.displayName ?? existingUser.name,
-          avatarUrl: cleanAvatar ?? existingUser.avatarUrl ?? existingUser.photoUrl,
-          photoUrl: cleanAvatar ?? existingUser.photoUrl ?? existingUser.avatarUrl,
           role: nextRole,
           comment: existingUser.comment ?? allowedRow?.comment ?? null,
           lastLoginAt: now,
@@ -242,7 +491,7 @@ export async function resolveOrCreateGoogleUser(identity: {
           action: 'initial_admin_assigned',
           targetUserId: updated.id,
           targetEmail: email,
-          detailsJson: { previousRole: existingUser.role, newRole: 'admin', via: 'google_login' },
+          detailsJson: { previousRole: existingUser.role, newRole: 'admin', via: 'email_setup' },
         });
       }
     } else {
@@ -255,13 +504,11 @@ export async function resolveOrCreateGoogleUser(identity: {
       const [created] = await tx
         .insert(users)
         .values({
-          uid: sub,
-          googleSub: sub,
           email,
+          passwordHash: params.passwordHash,
+          emailVerifiedAt: now,
           name: cleanName,
           displayName: cleanName,
-          avatarUrl: cleanAvatar,
-          photoUrl: cleanAvatar,
           role: assignedRole,
           isActive: true,
           comment: allowedRow?.comment ?? null,
@@ -279,12 +526,11 @@ export async function resolveOrCreateGoogleUser(identity: {
           action: 'initial_admin_assigned',
           targetUserId: created.id,
           targetEmail: email,
-          detailsJson: { newRole: 'admin', via: 'first_google_login' },
+          detailsJson: { newRole: 'admin', via: 'email_registration' },
         });
       }
     }
 
-    // Ensure default categories exist for new or migrated users
     const existingCats = await tx
       .select({ id: categories.id })
       .from(categories)
@@ -307,15 +553,133 @@ export async function resolveOrCreateGoogleUser(identity: {
 
     return resultUser;
   });
-
-  return user;
 }
 
 /**
- * Session management in PostgreSQL so sessions survive Docker restarts
- * and can be revoked immediately upon user block or whitelist removal.
+ * Finalizes email + password + OTP login after verification code check.
+ * Re-checks whitelist and blocked status inside the transaction.
  */
-export async function createUserSession(userId: number): Promise<{ rawToken: string; expiresAt: Date }> {
+export async function finalizeEmailLogin(params: { email: string }) {
+  return db.transaction(async (tx) => {
+    const { email, existingUser, allowedRow, initialAdminMatch } = await checkEmailWhitelistTx(
+      tx,
+      params.email,
+    );
+
+    if (!existingUser) {
+      throw new AuthDomainError(
+        'USER_NOT_FOUND',
+        'Учётная запись не найдена. Зарегистрируйтесь с этим email.',
+        404,
+      );
+    }
+
+    if (initialAdminMatch) {
+      if (!allowedRow) {
+        await tx.insert(allowedEmails).values({
+          email,
+          assignedRole: 'admin',
+          isActive: true,
+        });
+      } else if (allowedRow.assignedRole !== 'admin' || !allowedRow.isActive) {
+        await tx
+          .update(allowedEmails)
+          .set({ assignedRole: 'admin', isActive: true, updatedAt: new Date() })
+          .where(eq(allowedEmails.id, allowedRow.id));
+      }
+    }
+
+    const nextRole: UserRole = initialAdminMatch
+      ? 'admin'
+      : existingUser.role === 'admin'
+        ? 'admin'
+        : 'user';
+
+    const now = new Date();
+    const [updated] = await tx
+      .update(users)
+      .set({
+        role: nextRole,
+        emailVerifiedAt: existingUser.emailVerifiedAt ?? now,
+        lastLoginAt: now,
+        updatedAt: now,
+      })
+      .where(eq(users.id, existingUser.id))
+      .returning();
+
+    return updated;
+  });
+}
+
+/**
+ * Updates user's password hash and optionally revokes other/all sessions.
+ */
+export async function updateUserPassword(params: {
+  userId: number;
+  passwordHash: string;
+  action: 'password_changed' | 'password_reset';
+  revokeAllSessions?: boolean;
+  keepSessionId?: number | null;
+}) {
+  return db.transaction(async (tx) => {
+    const [target] = await tx
+      .select()
+      .from(users)
+      .where(eq(users.id, params.userId))
+      .limit(1);
+
+    if (!target) {
+      throw new AuthDomainError('NOT_FOUND', 'Пользователь не найден.', 404);
+    }
+
+    const now = new Date();
+    const [updated] = await tx
+      .update(users)
+      .set({
+        passwordHash: params.passwordHash,
+        emailVerifiedAt: target.emailVerifiedAt ?? now,
+        updatedAt: now,
+      })
+      .where(eq(users.id, target.id))
+      .returning();
+
+    if (params.revokeAllSessions) {
+      await tx.delete(userSessions).where(eq(userSessions.userId, target.id));
+    } else if (params.keepSessionId) {
+      await tx
+        .delete(userSessions)
+        .where(
+          and(eq(userSessions.userId, target.id), ne(userSessions.id, params.keepSessionId)),
+        );
+    }
+
+    await tx.insert(adminAuditLogs).values({
+      actorUserId: target.id,
+      actorEmail: normalizeEmail(target.email),
+      action: params.action,
+      targetUserId: target.id,
+      targetEmail: normalizeEmail(target.email),
+      detailsJson: {
+        sessionsRevoked: Boolean(params.revokeAllSessions || params.keepSessionId),
+      },
+    });
+
+    return updated;
+  });
+}
+
+/**
+ * Session management in PostgreSQL so sessions survive container restarts,
+ * display active devices, and can be revoked individually or all at once.
+ */
+export async function createUserSession(
+  userId: number,
+  meta?: {
+    userAgent?: string | null;
+    ipAddress?: string | null;
+    deviceLabel?: string | null;
+  },
+): Promise<{ sessionId: number; rawToken: string; expiresAt: Date }> {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
@@ -323,16 +687,23 @@ export async function createUserSession(userId: number): Promise<{ rawToken: str
   // Best-effort cleanup of expired sessions
   await db.delete(userSessions).where(sql`${userSessions.expiresAt} <= NOW()`);
 
-  await db.insert(userSessions).values({
-    userId,
-    tokenHash,
-    expiresAt,
-  });
+  const [created] = await db
+    .insert(userSessions)
+    .values({
+      userId,
+      tokenHash,
+      userAgent: meta?.userAgent ?? null,
+      ipAddress: meta?.ipAddress ?? null,
+      deviceLabel: meta?.deviceLabel ?? 'Неизвестное устройство',
+      expiresAt,
+    })
+    .returning({ id: userSessions.id });
 
-  return { rawToken, expiresAt };
+  return { sessionId: created.id, rawToken, expiresAt };
 }
 
 export async function getActiveSessionUser(rawToken: string | undefined | null): Promise<{
+  sessionId: number;
   user: typeof users.$inferSelect;
   revokedReason?: 'USER_BLOCKED' | 'ACCESS_REVOKED';
 } | null> {
@@ -355,7 +726,7 @@ export async function getActiveSessionUser(rawToken: string | undefined | null):
 
   if (!user.isActive) {
     await db.delete(userSessions).where(eq(userSessions.userId, user.id));
-    return { user, revokedReason: 'USER_BLOCKED' };
+    return { sessionId, user, revokedReason: 'USER_BLOCKED' };
   }
 
   const normalizedEmail = normalizeEmail(user.email);
@@ -370,7 +741,7 @@ export async function getActiveSessionUser(rawToken: string | undefined | null):
 
     if (!allowed || !allowed.isActive) {
       await db.delete(userSessions).where(eq(userSessions.userId, user.id));
-      return { user, revokedReason: 'ACCESS_REVOKED' };
+      return { sessionId, user, revokedReason: 'ACCESS_REVOKED' };
     }
   }
 
@@ -381,7 +752,81 @@ export async function getActiveSessionUser(rawToken: string | undefined | null):
     .where(eq(userSessions.id, sessionId))
     .catch(() => {});
 
-  return { user };
+  return { sessionId, user };
+}
+
+export async function listUserSessions(
+  userId: number,
+  currentSessionId?: number | null,
+): Promise<UserSessionRecord[]> {
+  const now = new Date();
+  const rows = await db
+    .select({
+      id: userSessions.id,
+      deviceLabel: userSessions.deviceLabel,
+      ipAddress: userSessions.ipAddress,
+      createdAt: userSessions.createdAt,
+      lastUsedAt: userSessions.lastUsedAt,
+      expiresAt: userSessions.expiresAt,
+    })
+    .from(userSessions)
+    .where(and(eq(userSessions.userId, userId), gt(userSessions.expiresAt, now)))
+    .orderBy(desc(userSessions.lastUsedAt));
+
+  return rows.map((r) => ({
+    id: r.id,
+    deviceLabel: r.deviceLabel || 'Неизвестное устройство',
+    ipAddress: r.ipAddress ?? null,
+    createdAt: r.createdAt.toISOString(),
+    lastUsedAt: r.lastUsedAt.toISOString(),
+    expiresAt: r.expiresAt.toISOString(),
+    isCurrent: currentSessionId != null && r.id === currentSessionId,
+  }));
+}
+
+export async function revokeUserSessionById(params: {
+  targetUserId: number;
+  sessionId: number;
+  actor: typeof users.$inferSelect;
+}): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const [deleted] = await tx
+      .delete(userSessions)
+      .where(
+        and(eq(userSessions.id, params.sessionId), eq(userSessions.userId, params.targetUserId)),
+      )
+      .returning({ id: userSessions.id, deviceLabel: userSessions.deviceLabel });
+
+    if (!deleted) return false;
+
+    const [targetUser] = await tx
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.id, params.targetUserId))
+      .limit(1);
+
+    await tx.insert(adminAuditLogs).values({
+      actorUserId: params.actor.id,
+      actorEmail: normalizeEmail(params.actor.email),
+      action: 'session_revoked',
+      targetUserId: params.targetUserId,
+      targetEmail: targetUser ? normalizeEmail(targetUser.email) : null,
+      detailsJson: { sessionId: deleted.id, deviceLabel: deleted.deviceLabel ?? null },
+    });
+
+    return true;
+  });
+}
+
+export async function revokeOtherUserSessions(params: {
+  userId: number;
+  currentSessionId: number;
+}): Promise<number> {
+  const deleted = await db
+    .delete(userSessions)
+    .where(and(eq(userSessions.userId, params.userId), ne(userSessions.id, params.currentSessionId)))
+    .returning({ id: userSessions.id });
+  return deleted.length;
 }
 
 export async function revokeSessionByToken(rawToken: string | undefined | null): Promise<void> {
@@ -390,8 +835,33 @@ export async function revokeSessionByToken(rawToken: string | undefined | null):
   await db.delete(userSessions).where(eq(userSessions.tokenHash, tokenHash));
 }
 
-export async function revokeAllUserSessions(userId: number): Promise<void> {
-  await db.delete(userSessions).where(eq(userSessions.userId, userId));
+export async function revokeAllUserSessions(
+  userId: number,
+  actor?: typeof users.$inferSelect,
+): Promise<number> {
+  const deleted = await db
+    .delete(userSessions)
+    .where(eq(userSessions.userId, userId))
+    .returning({ id: userSessions.id });
+
+  if (actor) {
+    const [targetUser] = await db
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    await db.insert(adminAuditLogs).values({
+      actorUserId: actor.id,
+      actorEmail: normalizeEmail(actor.email),
+      action: 'sessions_revoked_all',
+      targetUserId: userId,
+      targetEmail: targetUser ? normalizeEmail(targetUser.email) : null,
+      detailsJson: { revokedCount: deleted.length },
+    });
+  }
+
+  return deleted.length;
 }
 
 // =============================================================================
@@ -403,10 +873,24 @@ export async function listAdminUsersAndWhitelist(filters?: {
   role?: string;
   status?: string;
 }) {
-  const [userRows, allowedRows] = await Promise.all([
+  const now = new Date();
+  const [userRows, allowedRows, sessionCountRows] = await Promise.all([
     db.select().from(users).orderBy(desc(users.createdAt)),
     db.select().from(allowedEmails).orderBy(desc(allowedEmails.createdAt)),
+    db
+      .select({
+        userId: userSessions.userId,
+        cnt: sql<number>`count(*)::int`,
+      })
+      .from(userSessions)
+      .where(gt(userSessions.expiresAt, now))
+      .groupBy(userSessions.userId),
   ]);
+
+  const sessionsByUserId = new Map<number, number>();
+  for (const row of sessionCountRows) {
+    sessionsByUserId.set(row.userId, Number(row.cnt));
+  }
 
   const initialEmail = getInitialAdminEmail();
   const userByEmail = new Map<string, typeof users.$inferSelect>();
@@ -426,12 +910,14 @@ export async function listAdminUsersAndWhitelist(filters?: {
     const wl = allowedByEmail.get(emailNorm);
     return {
       id: u.id,
-      googleSub: u.googleSub,
       email: emailNorm,
       name: u.name ?? u.displayName ?? null,
       avatarUrl: u.avatarUrl ?? u.photoUrl ?? null,
       role: u.role === 'admin' ? 'admin' : 'user',
       isActive: u.isActive,
+      hasPassword: Boolean(u.passwordHash),
+      emailVerified: Boolean(u.emailVerifiedAt),
+      activeSessionsCount: sessionsByUserId.get(u.id) ?? 0,
       comment: u.comment ?? wl?.comment ?? null,
       createdAt: u.createdAt.toISOString(),
       updatedAt: u.updatedAt.toISOString(),
@@ -525,7 +1011,7 @@ export async function addAllowedEmail(params: {
       .limit(1);
 
     if (existing) {
-      throw new AuthDomainError('EMAIL_EXISTS', 'Этот Gmail-адрес уже есть в белом списке.', 409);
+      throw new AuthDomainError('EMAIL_EXISTS', 'Этот email уже есть в белом списке.', 409);
     }
 
     const [inserted] = await tx

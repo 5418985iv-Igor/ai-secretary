@@ -37,10 +37,12 @@ export const users = pgTable(
   'users',
   {
     id: serial('id').primaryKey(),
-    // Legacy Firebase UID kept nullable for backward-compatible migration of existing rows
+    // Legacy Firebase UID & Google Subject kept nullable for non-destructive migration of existing rows
     uid: text('uid').unique(),
     googleSub: text('google_sub'),
     email: text('email').notNull(),
+    passwordHash: text('password_hash'),
+    emailVerifiedAt: timestamp('email_verified_at'),
     name: text('name'),
     avatarUrl: text('avatar_url'),
     // Legacy display columns kept in sync so no existing data or queries break
@@ -83,6 +85,11 @@ export const allowedEmails = pgTable(
   ],
 );
 
+export interface PendingAuthPayload {
+  name?: string | null;
+  passwordHash?: string | null;
+}
+
 export const userSessions = pgTable(
   'user_sessions',
   {
@@ -91,6 +98,9 @@ export const userSessions = pgTable(
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
     tokenHash: text('token_hash').notNull().unique(),
+    userAgent: text('user_agent'),
+    ipAddress: text('ip_address'),
+    deviceLabel: text('device_label'),
     expiresAt: timestamp('expires_at').notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     lastUsedAt: timestamp('last_used_at').defaultNow().notNull(),
@@ -98,6 +108,32 @@ export const userSessions = pgTable(
   (table) => [
     index('user_sessions_user_id_idx').on(table.userId),
     index('user_sessions_expires_at_idx').on(table.expiresAt),
+  ],
+);
+
+export const emailVerificationCodes = pgTable(
+  'email_verification_codes',
+  {
+    id: serial('id').primaryKey(),
+    email: text('email').notNull(),
+    purpose: text('purpose').notNull(), // register | login | reset_password
+    codeHash: text('code_hash').notNull(),
+    payloadJson: jsonb('payload_json').$type<PendingAuthPayload | null>(),
+    attempts: integer('attempts').notNull().default(0),
+    expiresAt: timestamp('expires_at').notNull(),
+    consumedAt: timestamp('consumed_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('email_verification_codes_email_purpose_idx').on(
+      sql`lower(btrim(${table.email}))`,
+      table.purpose,
+    ),
+    index('email_verification_codes_expires_at_idx').on(table.expiresAt),
+    check(
+      'email_verification_codes_purpose_check',
+      sql`${table.purpose} IN ('register', 'login', 'reset_password')`,
+    ),
   ],
 );
 

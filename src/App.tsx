@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   CheckSquare,
   FolderKanban,
@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError, api } from './lib/api';
-import { isTrustedOAuthOrigin, mapAuthErrorMessage, requestGoogleAuthUrl } from './lib/auth';
+import { mapAuthErrorMessage } from './lib/auth';
 import { isTaskActive, isTaskOverdue } from './lib/utils';
 import { LoginView } from './components/LoginView';
 import { HomeView } from './components/HomeView';
@@ -60,10 +60,7 @@ export default function App() {
   const [sessionUser, setSessionUser] = useState<UserProfile | null>(null);
   const [authConfig, setAuthConfig] = useState<AuthConfigStatus | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const popupRef = useRef<Window | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
 
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [loadingData, setLoadingData] = useState(false);
@@ -94,13 +91,6 @@ export default function App() {
       meta.setAttribute('content', theme === 'dark' ? '#0f172a' : '#f8fafc');
     }
   }, [theme]);
-
-  const stopPolling = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  }, []);
 
   const handleAccessLost = useCallback((reason?: string) => {
     setSessionUser(null);
@@ -158,73 +148,15 @@ export default function App() {
     }
   }, [loadWorkspace]);
 
-  // Initial session check & URL error param handling (for non-popup redirect fallback)
+  // Initial session check
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const urlError = params.get('auth_error');
-    if (urlError) {
-      setAuthError(mapAuthErrorMessage(urlError));
-      params.delete('auth_error');
-      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
-      window.history.replaceState({}, '', nextUrl);
-    }
     void checkSession(true);
   }, [checkSession]);
 
-  // Strict same-origin postMessage listener for Google OAuth popup
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (!isTrustedOAuthOrigin(event.origin)) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
-
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        stopPolling();
-        popupRef.current = null;
-        setAuthBusy(false);
-        setAuthError(null);
-        void checkSession(true);
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        stopPolling();
-        popupRef.current = null;
-        setAuthBusy(false);
-        setAuthError(mapAuthErrorMessage(event.data.errorCode, event.data.error));
-      }
-    };
-
-    window.addEventListener('message', handleMessage);
-    return () => {
-      window.removeEventListener('message', handleMessage);
-      stopPolling();
-    };
-  }, [checkSession, stopPolling]);
-
-  const handleSignIn = async () => {
+  const handleAuthenticated = async (user: UserProfile) => {
+    setSessionUser(user);
     setAuthError(null);
-    setAuthBusy(true);
-    try {
-      const authUrl = await requestGoogleAuthUrl();
-      // Open Google's authorization URL directly (never a container route)
-      const popup = window.open(authUrl, 'google_oauth_popup', 'width=520,height=660');
-      if (!popup) {
-        setAuthBusy(false);
-        setAuthError('Браузер заблокировал всплывающее окно. Разрешите popup-окна и попробуйте снова.');
-        return;
-      }
-
-      popupRef.current = popup;
-      stopPolling();
-      pollTimerRef.current = window.setInterval(() => {
-        if (!popup.closed) return;
-        stopPolling();
-        popupRef.current = null;
-        setAuthBusy(false);
-        // Re-check session in case COOP severed window.opener
-        void checkSession(true);
-      }, 500);
-    } catch (err) {
-      setAuthBusy(false);
-      setAuthError(err instanceof Error ? err.message : 'Не удалось начать вход через Google.');
-    }
+    await loadWorkspace();
   };
 
   const handleSignOut = async () => {
@@ -287,9 +219,9 @@ export default function App() {
     return (
       <>
         <LoginView
-          onSignIn={handleSignIn}
-          error={authError}
-          busy={authBusy}
+          onAuthenticated={handleAuthenticated}
+          externalError={authError}
+          onClearExternalError={() => setAuthError(null)}
           config={authConfig}
         />
         <OfflineIndicator />
@@ -628,6 +560,7 @@ export default function App() {
               onThemeChange={handleThemeChange}
               onRefresh={() => loadWorkspace(true)}
               onSignOut={handleSignOut}
+              onAccessLost={handleAccessLost}
               onToast={showToast}
             />
           )}

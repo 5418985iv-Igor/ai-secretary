@@ -149,6 +149,8 @@ export interface UserSettingsData {
 
 export type UserRole = 'admin' | 'user';
 
+export type VerificationPurpose = 'register' | 'login' | 'reset_password';
+
 export interface UserProfile {
   id: number;
   email: string;
@@ -158,23 +160,46 @@ export interface UserProfile {
   photoUrl: string | null;
   role: UserRole;
   isActive: boolean;
+  emailVerified: boolean;
+  hasPassword: boolean;
   createdAt: string;
   lastLoginAt: string | null;
   settings: UserSettingsData;
 }
 
+export interface UserSessionRecord {
+  id: number;
+  deviceLabel: string;
+  ipAddress: string | null;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
 export interface AuthConfigStatus {
-  googleConfigured: boolean;
-  missing: string[];
+  smtpConfigured: boolean;
+  missingSmtp: string[];
   initialAdminConfigured: boolean;
   hasActiveAdmin: boolean;
-  redirectUri: string;
+  codeTtlMinutes: number;
+  resendCooldownSeconds: number;
 }
 
 export interface AuthMeResponse {
   authenticated: boolean;
   user: UserProfile | null;
   config: AuthConfigStatus;
+  currentSessionId?: number | null;
+}
+
+export interface AuthCodeChallengeResponse {
+  status: 'code_sent';
+  email: string;
+  purpose: VerificationPurpose;
+  expiresInSeconds: number;
+  resendAfterSeconds: number;
+  message: string;
 }
 
 export interface AllowedEmailRecord {
@@ -194,12 +219,14 @@ export interface AllowedEmailRecord {
 
 export interface AdminUserRecord {
   id: number;
-  googleSub: string | null;
   email: string;
   name: string | null;
   avatarUrl: string | null;
   role: UserRole;
   isActive: boolean;
+  hasPassword: boolean;
+  emailVerified: boolean;
+  activeSessionsCount: number;
   comment: string | null;
   createdAt: string;
   updatedAt: string;
@@ -219,7 +246,11 @@ export type AuditAction =
   | 'user_blocked'
   | 'user_unblocked'
   | 'user_deleted'
-  | 'initial_admin_assigned';
+  | 'initial_admin_assigned'
+  | 'password_changed'
+  | 'password_reset'
+  | 'session_revoked'
+  | 'sessions_revoked_all';
 
 export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   allowed_email_added: 'Email добавлен в белый список',
@@ -231,6 +262,10 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   user_unblocked: 'Пользователь разблокирован',
   user_deleted: 'Пользователь удалён',
   initial_admin_assigned: 'Назначен первоначальный администратор',
+  password_changed: 'Пароль изменён',
+  password_reset: 'Пароль сброшен',
+  session_revoked: 'Сессия завершена',
+  sessions_revoked_all: 'Все сессии завершены',
 };
 
 export interface AuditLogRecord {

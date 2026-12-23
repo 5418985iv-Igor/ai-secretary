@@ -6,6 +6,7 @@ import type {
   AllowedEmailRecord,
   AskResult,
   AuditLogRecord,
+  AuthCodeChallengeResponse,
   AuthMeResponse,
   BootstrapPayload,
   CaptureResult,
@@ -21,7 +22,9 @@ import type {
   TaskStatus,
   UserProfile,
   UserRole,
+  UserSessionRecord,
   UserSettingsData,
+  VerificationPurpose,
 } from '../shared/types';
 
 export class ApiError extends Error {
@@ -68,6 +71,104 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
 export const api = {
   async authMe(): Promise<AuthMeResponse & { revokedReason?: string | null }> {
     const res = await authFetch('/api/auth/me');
+    return parseJsonOrThrow(res);
+  },
+
+  async register(payload: {
+    email: string;
+    name?: string | null;
+    password: string;
+  }): Promise<AuthCodeChallengeResponse> {
+    const res = await authFetch('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow<AuthCodeChallengeResponse>(res);
+  },
+
+  async login(payload: {
+    email: string;
+    password: string;
+  }): Promise<AuthCodeChallengeResponse> {
+    const res = await authFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow<AuthCodeChallengeResponse>(res);
+  },
+
+  async verifyCode(payload: {
+    email: string;
+    purpose: 'register' | 'login';
+    code: string;
+  }): Promise<{ user: UserProfile; currentSessionId: number }> {
+    const res = await authFetch('/api/auth/verify-code', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async resendCode(payload: {
+    email: string;
+    purpose: VerificationPurpose;
+  }): Promise<AuthCodeChallengeResponse> {
+    const res = await authFetch('/api/auth/resend-code', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow<AuthCodeChallengeResponse>(res);
+  },
+
+  async requestPasswordReset(email: string): Promise<AuthCodeChallengeResponse> {
+    const res = await authFetch('/api/auth/password-reset/request', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+    return parseJsonOrThrow<AuthCodeChallengeResponse>(res);
+  },
+
+  async confirmPasswordReset(payload: {
+    email: string;
+    code: string;
+    newPassword: string;
+  }): Promise<{ user: UserProfile; currentSessionId: number }> {
+    const res = await authFetch('/api/auth/password-reset/confirm', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async changePassword(payload: {
+    currentPassword: string;
+    newPassword: string;
+    revokeOtherSessions?: boolean;
+  }): Promise<{ ok: boolean; user: UserProfile }> {
+    const res = await authFetch('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async getMySessions(): Promise<{ sessions: UserSessionRecord[]; currentSessionId: number | null }> {
+    const res = await authFetch('/api/auth/sessions');
+    return parseJsonOrThrow(res);
+  },
+
+  async revokeMySession(sessionId: number): Promise<{ ok: boolean; revokedId: number; loggedOutCurrent: boolean }> {
+    const res = await authFetch(`/api/auth/sessions/${sessionId}`, { method: 'DELETE' });
+    return parseJsonOrThrow(res);
+  },
+
+  async revokeOtherSessions(): Promise<{ ok: boolean; revokedCount: number }> {
+    const res = await authFetch('/api/auth/sessions/revoke-others', { method: 'POST' });
+    return parseJsonOrThrow(res);
+  },
+
+  async revokeAllMySessions(): Promise<{ ok: boolean; revokedCount: number; loggedOutCurrent: boolean }> {
+    const res = await authFetch('/api/auth/sessions/revoke-all', { method: 'POST' });
     return parseJsonOrThrow(res);
   },
 
@@ -156,6 +257,30 @@ export const api = {
   async adminDeleteUser(id: number): Promise<{ deletedId: number; email: string }> {
     const res = await authFetch(`/api/admin/users/${id}`, {
       method: 'DELETE',
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async adminGetUserSessions(userId: number): Promise<{ sessions: UserSessionRecord[] }> {
+    const res = await authFetch(`/api/admin/users/${userId}/sessions`);
+    return parseJsonOrThrow(res);
+  },
+
+  async adminRevokeUserSession(
+    userId: number,
+    sessionId: number,
+  ): Promise<{ ok: boolean; revokedId: number; loggedOutCurrent: boolean }> {
+    const res = await authFetch(`/api/admin/users/${userId}/sessions/${sessionId}`, {
+      method: 'DELETE',
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async adminRevokeAllUserSessions(
+    userId: number,
+  ): Promise<{ ok: boolean; revokedCount: number; loggedOutCurrent: boolean }> {
+    const res = await authFetch(`/api/admin/users/${userId}/sessions/revoke-all`, {
+      method: 'POST',
     });
     return parseJsonOrThrow(res);
   },
